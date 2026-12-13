@@ -5,7 +5,8 @@
 //! [`ranged::File`], and a url that runs out part way is asked for again.
 //!
 //! Qobuz tracks are never kept: no shelf, so nothing of a stream reaches the vault, the cache
-//! or a download, and every play asks Qobuz for the stream again.
+//! or a download, and every play asks Qobuz for the stream again. What spools while a track
+//! plays is sealed on disk.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use engine::{self, Fetch, Loudness};
-use music::{Ask, Encoding, PlaybackFactory, Quality, TrackId};
+use music::{Ask, Encoding, PlaybackFactory, TrackId};
 use reqwest::header::HeaderMap;
 use rodio::Source as _;
 use sound::decode::{Decoded, Media};
@@ -21,7 +22,7 @@ use sound::ranged::{self, Address, Resuming};
 use sound::stream::{self, Stream};
 
 use crate::api::Expired;
-use crate::client::QobuzClient;
+use crate::client::{Grant, QobuzClient};
 use crate::wire;
 
 /// How long a track may take to arrive as far as the preroll before its load fails.
@@ -56,24 +57,30 @@ struct Qobuz {
 }
 
 /// What a download asks Qobuz for a fresh url of the file it is fetching, once the signed one
-/// it holds has run out.
+/// it holds has run out: the same track at the format it was granted.
 struct Renewal {
     client: QobuzClient,
     id: String,
-    quality: Quality,
+    grant: Grant,
 }
 
 impl stream::Body for Long {
     fn ceiling(&self) -> usize {
         usize::try_from(SPOOL_CEILING).unwrap_or(usize::MAX)
     }
+
+    /// The stream is plain audio, so what spools to disk is sealed and never a file another
+    /// program could play.
+    fn confidential(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]
 impl ranged::Renew for Renewal {
     async fn url(&self) -> Result<(String, HeaderMap)> {
-        let grant = self.client.grant(&self.id, self.quality).await?;
-        Ok((grant.url, HeaderMap::new()))
+        let url = self.client.renew(&self.id, &self.grant).await?;
+        Ok((url, HeaderMap::new()))
     }
 }
 
@@ -134,9 +141,10 @@ impl Fetch for Qobuz {
         let renewal = Arc::new(Renewal {
             client: self.client.clone(),
             id: id.to_owned(),
-            quality: ask.quality,
+            grant: grant.clone(),
         });
-        let (stream, file) = tokio::time::timeout(PRIMING, self.arrive(id, grant.url, renewal))
+        let url = grant.url.clone();
+        let (stream, file) = tokio::time::timeout(PRIMING, self.arrive(id, url, renewal))
             .await
             .context("the qobuz track did not start arriving in time")??;
         let listed = listing.as_ref();

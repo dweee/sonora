@@ -63,6 +63,23 @@ pub(crate) fn forget() {
     credentials::remove(&path());
 }
 
+/// Writes `credentials` over the stored sign-in only while that is still the one holding
+/// `token`, so a session that was signed out of or replaced writes nothing back.
+pub(crate) fn replace(token: &str, credentials: &Credentials) -> Result<()> {
+    match load().is_some_and(|stored| stored.token == token) {
+        true => store(credentials),
+        false => Ok(()),
+    }
+}
+
+/// Forgets the stored sign-in only while it is still the one holding `token`, so a late
+/// refusal of an old token never removes a sign-in made since.
+pub(crate) fn forget_if(token: &str) {
+    if load().is_some_and(|stored| stored.token == token) {
+        forget();
+    }
+}
+
 /// Reads stored credentials, refusing a file that lacks any part of them.
 fn read(bytes: &[u8]) -> Option<Credentials> {
     let credentials: Credentials = serde_json::from_slice(bytes).ok()?;

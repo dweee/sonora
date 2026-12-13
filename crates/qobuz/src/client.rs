@@ -19,7 +19,7 @@ use music::{
 };
 use serde_json::{Value, json};
 
-use crate::api::{self, Api, Missing};
+use crate::api::{self, Api, Missing, Pager};
 use crate::wire;
 
 /// The page that sells a plan streaming full tracks, for a listener whose account has none.
@@ -82,6 +82,8 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct Grant {
     pub url: String,
+    /// The format Qobuz granted, which a renewal of the url has to name again.
+    pub format: u64,
     pub encoding: Option<Encoding>,
     pub duration: Option<Duration>,
 }
@@ -89,6 +91,7 @@ pub(crate) struct Grant {
 impl fmt::Debug for Grant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Grant")
+            .field("format", &self.format)
             .field("encoding", &self.encoding)
             .field("duration", &self.duration)
             .finish_non_exhaustive()
@@ -144,26 +147,51 @@ impl QobuzClient {
     /// and a track Qobuz only previews is `Missing`.
     pub(crate) async fn grant(&self, track_id: &str, quality: Quality) -> Result<Grant> {
         for format in formats(quality.within(QUALITIES)) {
-            let fields = [
-                ("format_id", format.to_string()),
-                ("intent", "stream".to_owned()),
-                ("track_id", track_id.to_owned()),
-            ];
-            let answer = match self.api().signed("track/getFileUrl", &fields).await {
-                Ok(answer) => answer,
-                Err(error) if error.is::<Missing>() => continue,
-                Err(error) => return Err(error.context("qobuz refused the stream")),
-            };
-            match read_grant(&answer)? {
-                Some((grant, granted)) => {
+            match self.ask_grant(track_id, *format).await {
+                Ok(Some((grant, granted))) => {
                     self.keep_grant(track_id, granted);
                     return Ok(grant);
                 }
-                None => continue,
+                Ok(None) => continue,
+                Err(error) if error.is::<Missing>() => continue,
+                Err(error) => return Err(error),
             }
         }
         Err(anyhow!(Missing))
             .with_context(|| format!("qobuz streams no full version of {track_id}"))
+    }
+
+    /// A fresh url for the file `grant` was for, once its signed url has run out part way.
+    /// Only the format the stream was granted at is asked for, since a range of another file
+    /// does not continue this one. The play keeps the report blob of its first grant.
+    pub(crate) async fn renew(&self, track_id: &str, grant: &Grant) -> Result<String> {
+        let (fresh, _) = self
+            .ask_grant(track_id, grant.format)
+            .await?
+            .with_context(|| format!("qobuz no longer streams {track_id} in full"))?;
+        if fresh.format != grant.format {
+            bail!(
+                "qobuz now streams {track_id} as format {} rather than {}",
+                fresh.format,
+                grant.format
+            );
+        }
+        Ok(fresh.url)
+    }
+
+    /// Asks for `track_id` at one format. `None` when Qobuz offers only a preview there.
+    async fn ask_grant(&self, track_id: &str, format: u64) -> Result<Option<(Grant, Granted)>> {
+        let fields = [
+            ("format_id", format.to_string()),
+            ("intent", "stream".to_owned()),
+            ("track_id", track_id.to_owned()),
+        ];
+        let answer = self
+            .api()
+            .signed("track/getFileUrl", &fields)
+            .await
+            .context("qobuz refused the stream")?;
+        read_grant(&answer, format)
     }
 
     fn keep_grant(&self, track_id: &str, granted: Granted) {
@@ -236,6 +264,9 @@ impl QobuzClient {
     /// The artist's most popular tracks, as Qobuz ranks a search for their name, keeping only
     /// tracks they perform.
     async fn top_tracks(&self, artist_id: &str, name: &str) -> Result<Vec<Track>> {
+        if name.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let found = self.search_raw(name, Some("tracks"), 50).await?;
         let (rows, _) = wire::page(&found, "tracks");
         Ok(rows
@@ -247,31 +278,11 @@ impl QobuzClient {
     }
 
     async fn album_value(&self, album_id: &str) -> Result<(Value, Vec<Track>)> {
-        let (album, first) = self
+        let (album, rows) = self
             .api()
-            .page(
-                "album/get",
-                "tracks",
-                &[("album_id", album_id.to_owned())],
-                0,
-            )
+            .listing("album/get", "tracks", &[("album_id", album_id.to_owned())])
             .await
             .with_context(|| format!("cannot load the qobuz album {album_id}"))?;
-        let mut more = first.more(0);
-        let mut rows = first.items;
-        while more && !rows.is_empty() {
-            let (_, page) = self
-                .api()
-                .page(
-                    "album/get",
-                    "tracks",
-                    &[("album_id", album_id.to_owned())],
-                    rows.len(),
-                )
-                .await?;
-            more = page.more(rows.len()) && !page.items.is_empty();
-            rows.extend(page.items);
-        }
         let tracks = rows
             .iter()
             .filter_map(|row| wire::track(row, Some(&album)))
@@ -286,23 +297,10 @@ impl QobuzClient {
             ("playlist_id", playlist_id.to_owned()),
             ("extra", "tracks".to_owned()),
         ];
-        let (header, first) = self
-            .api()
-            .page("playlist/get", "tracks", &fields, 0)
+        self.api()
+            .listing("playlist/get", "tracks", &fields)
             .await
-            .with_context(|| format!("cannot load the qobuz playlist {playlist_id}"))?;
-        let mut more = first.more(0);
-        let mut rows = first.items;
-        while more && !rows.is_empty() {
-            let (_, page) = self
-                .api()
-                .page("playlist/get", "tracks", &fields, rows.len())
-                .await
-                .with_context(|| format!("cannot load the qobuz playlist {playlist_id}"))?;
-            more = page.more(rows.len()) && !page.items.is_empty();
-            rows.extend(page.items);
-        }
-        Ok((header, rows))
+            .with_context(|| format!("cannot load the qobuz playlist {playlist_id}"))
     }
 
     async fn favorites(&self, kind: &str) -> Result<Vec<Value>> {
@@ -333,11 +331,11 @@ impl QobuzClient {
                 ("type", kind.to_owned()),
                 ("user_id", client.user_id().to_owned()),
             ];
-            let mut offset = 0;
+            let mut pager = Pager::default();
             loop {
                 let page = client
                     .api()
-                    .page("favorite/getUserFavorites", kind, &fields, offset)
+                    .page("favorite/getUserFavorites", kind, &fields, pager.offset)
                     .await
                     .with_context(|| format!("cannot load the favorite {kind}"));
                 let rows = match page {
@@ -347,14 +345,12 @@ impl QobuzClient {
                         return;
                     }
                 };
-                let more = rows.more(offset) && !rows.items.is_empty();
-                offset += rows.items.len();
-                let items = rows.items.iter().filter_map(read).collect();
+                let taken = pager.take(rows);
                 let page = Page {
-                    total: rows.total,
-                    items,
+                    total: taken.total,
+                    items: taken.items.iter().filter_map(read).collect(),
                 };
-                if sender.send(Ok(page)).await.is_err() || !more {
+                if sender.send(Ok(page)).await.is_err() || !taken.more {
                     return;
                 }
             }
@@ -424,7 +420,7 @@ impl MusicApi for QobuzClient {
 
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
         let value = self.artist_value(artist_id, 50).await?;
-        let name = value["name"].as_str().unwrap_or_default().to_owned();
+        let name = wire::text(&value["name"]).unwrap_or_default();
         let mut albums: Vec<Album> = wire::page(&value, "albums")
             .0
             .iter()
@@ -441,10 +437,8 @@ impl MusicApi for QobuzClient {
     }
 
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let name = self.artist_value(artist_id, 0).await?["name"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        let value = self.artist_value(artist_id, 0).await?;
+        let name = wire::text(&value["name"]).unwrap_or_default();
         let (albums, top_tracks) = tokio::join!(
             self.artist_albums(artist_id),
             self.top_tracks(artist_id, &name)
@@ -488,7 +482,7 @@ impl MusicApi for QobuzClient {
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
         let value = self.artist_value(artist_id, 0).await?;
         Ok(ArtistProfile {
-            name: value["name"].as_str().unwrap_or_default().to_owned(),
+            name: wire::text(&value["name"]).unwrap_or_default(),
             cover_large: wire::artist_picture(&value, true),
             biography: wire::biography(&value),
         })
@@ -925,7 +919,7 @@ impl IsrcLookup for QobuzClient {
 
 /// The formats to ask for at `quality`, best first: FLAC up to 24-bit 192 kHz, 24-bit 96 kHz,
 /// 16-bit 44.1 kHz, then MP3 at 320 kbps.
-fn formats(quality: Quality) -> &'static [u32] {
+fn formats(quality: Quality) -> &'static [u64] {
     match quality {
         Quality::HiRes => &[27, 7, 6, 5],
         Quality::Lossless => &[6, 5],
@@ -933,25 +927,25 @@ fn formats(quality: Quality) -> &'static [u32] {
     }
 }
 
-/// A full-track grant out of a `track/getFileUrl` answer. `None` for a preview of a track the
-/// plan covers but this format does not, so the caller tries the next format down. A preview
-/// because the account has no streaming plan at all is `Unsubscribed`, since no other track
-/// will play either.
-fn read_grant(answer: &Value) -> Result<Option<(Grant, Granted)>> {
+/// A full-track grant out of a `track/getFileUrl` answer to a request for `asked`. An account
+/// with no streaming plan is `Unsubscribed` whatever else the answer says, since no other track
+/// will play either. `None` for a preview, or for no url at all, so the caller tries the next
+/// format down.
+fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
     let unplanned = answer["restrictions"]
         .as_array()
         .into_iter()
         .flatten()
         .any(|restriction| restriction["code"].as_str() == Some(NO_PLAN));
-    let sample = answer["sample"].as_bool() == Some(true)
-        || answer["is_sample"].as_bool() == Some(true)
+    if unplanned {
+        return Err(anyhow!(Unsubscribed { upgrade: UPGRADE }));
+    }
+    let sample = truthy(&answer["sample"])
+        || truthy(&answer["is_sample"])
         || answer["intent"]
             .as_str()
             .is_some_and(|intent| intent != "stream");
     if sample {
-        if unplanned {
-            return Err(anyhow!(Unsubscribed { upgrade: UPGRADE }));
-        }
         return Ok(None);
     }
     let Some(url) = answer["url"].as_str().filter(|url| !url.is_empty()) else {
@@ -960,7 +954,7 @@ fn read_grant(answer: &Value) -> Result<Option<(Grant, Granted)>> {
     if !url.starts_with("https://") {
         bail!("qobuz granted a stream that is not https");
     }
-    let format = answer["format_id"].as_u64().unwrap_or(0);
+    let format = answer["format_id"].as_u64().unwrap_or(asked);
     let encoding = match answer["mime_type"].as_str() {
         Some("audio/flac") => answer["bit_depth"]
             .as_u64()
@@ -974,6 +968,7 @@ fn read_grant(answer: &Value) -> Result<Option<(Grant, Granted)>> {
     };
     let grant = Grant {
         url: url.to_owned(),
+        format,
         encoding,
         duration: answer["duration"].as_u64().map(Duration::from_secs),
     };
@@ -982,6 +977,13 @@ fn read_grant(answer: &Value) -> Result<Option<(Grant, Granted)>> {
         blob: answer["blob"].as_str().map(str::to_owned),
     };
     Ok(Some((grant, granted)))
+}
+
+/// Whether a flag is set, as Qobuz writes it either as a boolean or as a number.
+fn truthy(flag: &Value) -> bool {
+    flag.as_bool()
+        .or_else(|| flag.as_u64().map(|number| number != 0))
+        .unwrap_or(false)
 }
 
 /// The entry ids of every row of `rows` that holds one of `track_ids`.
@@ -1132,7 +1134,7 @@ mod tests {
 
     #[test]
     fn refuses_a_stream_that_is_not_https() {
-        assert!(read_grant(&json!({"url": "http://cdn.test/full"})).is_err());
+        assert!(read_grant(&json!({"url": "http://cdn.test/full"}), 6).is_err());
     }
 
     #[tokio::test]
@@ -1210,5 +1212,60 @@ mod tests {
         assert!(found.playlists.unwrap()[0].owned);
         assert_eq!(server.sent().len(), 1);
         assert!(!query(&server.sent()[0]).contains_key("type"));
+    }
+
+    #[test]
+    fn no_plan_is_unsubscribed_even_without_a_sample_flag() {
+        let answer = json!({"restrictions": [{"code": "UserUncredentialed"}]});
+        let error = read_grant(&answer, 27).err().unwrap();
+        assert!(error.is::<Unsubscribed>());
+        let with_url =
+            json!({"url": "https://cdn.test/x", "restrictions": [{"code": "UserUncredentialed"}]});
+        assert!(read_grant(&with_url, 27).is_err());
+    }
+
+    #[test]
+    fn a_sample_written_as_a_number_is_still_a_preview() {
+        let answer = json!({"url": "https://cdn.test/preview", "sample": 1});
+        assert!(read_grant(&answer, 6).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_grant_without_a_format_is_at_the_format_asked_for() {
+        let (grant, granted) = read_grant(&json!({"url": "https://cdn.test/full"}), 7)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.format, 7);
+        assert_eq!(granted.format, 7);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_asks_for_the_granted_format_alone_and_keeps_the_first_blob() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"url": "https://cdn.test/a", "format_id": 6, "blob": "first"}),
+            ),
+            (
+                200,
+                json!({"url": "https://cdn.test/b", "format_id": 6, "blob": "second"}),
+            ),
+            (200, json!({"url": "https://cdn.test/c", "format_id": 5})),
+        ]);
+        let client = client(&server);
+        let grant = client.grant("99", Quality::Lossless).await.unwrap();
+        assert_eq!(
+            client.renew("99", &grant).await.unwrap(),
+            "https://cdn.test/b"
+        );
+        // a renewal granted at another format is another file, which a range cannot continue
+        assert!(client.renew("99", &grant).await.is_err());
+        let formats: Vec<String> = server
+            .sent()
+            .iter()
+            .map(|sent| query(sent)["format_id"].clone())
+            .collect();
+        assert_eq!(formats, ["6", "6", "6"]);
+        assert_eq!(client.granted("99").unwrap().blob.as_deref(), Some("first"));
     }
 }

@@ -5,32 +5,46 @@
 //! Nothing here is stored in the source: the pair is read again whenever Qobuz stops accepting
 //! the one a session holds.
 
+use std::time::Duration;
+
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 
 use crate::auth::App;
 
 /// The web player, whose sign-in page names the script the pair is read from.
-const PLAYER: &str = "https://play.qobuz.com";
+pub(crate) const PLAYER: &str = "https://play.qobuz.com";
+
+/// How long the player's page or script may take to arrive before the read is given up on.
+const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How many trailing characters of the joined seed are padding rather than key.
 const PADDING: usize = 44;
 
-/// Fetches the web player's current application id and signing key.
-pub(crate) async fn discover(http: &reqwest::Client) -> Result<App> {
-    let page = fetch(http, &format!("{PLAYER}/login"))
+/// Fetches the current application id and signing key of the web player at `player`. `http`
+/// carries no credentials, since the player is public.
+pub(crate) async fn discover(http: &reqwest::Client, player: &str) -> Result<App> {
+    let player = player.trim_end_matches('/');
+    let page = fetch(http, &format!("{player}/login"))
         .await
         .context("cannot load the qobuz web player")?;
     let script = script_path(&page).context("the qobuz web player names no script")?;
-    let bundle = fetch(http, &format!("{PLAYER}{script}"))
+    let bundle = fetch(http, &format!("{player}{script}"))
         .await
         .context("cannot load the qobuz web player's script")?;
     read_bundle(&bundle)
 }
 
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
-    let response = http.get(url).send().await?.error_for_status()?;
-    Ok(response.text().await?)
+    let response = http
+        .get(url)
+        .timeout(TIMEOUT)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
+    Ok(response.text().await.map_err(reqwest::Error::without_url)?)
 }
 
 /// The path of the player's main script, `/resources/<version>/bundle.js`, out of its page.

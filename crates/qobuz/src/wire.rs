@@ -29,7 +29,7 @@ pub(crate) fn id(value: &Value) -> Option<String> {
 
 /// The text of a field, trimmed, with the HTML references some titles carry decoded. `None`
 /// when it is missing or blank.
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     let text = value.as_str()?.trim();
     (!text.is_empty()).then(|| escape::unescape(text).into_owned())
 }
@@ -295,16 +295,21 @@ pub(crate) fn credits(track: &Value) -> Vec<Credit> {
         .collect()
 }
 
-/// A role as Qobuz spells it, made readable: `MainArtist` reads `Main artist`.
+/// A role as Qobuz spells it, made readable: `MainArtist` reads `Main artist`, while a role
+/// already spaced or in capitals, such as `Background Vocals` or `DJ`, stays as it is.
 fn role(raw: &str) -> String {
     let mut spaced = String::with_capacity(raw.len() + 4);
-    for (at, character) in raw.char_indices() {
-        if at > 0 && character.is_uppercase() {
-            spaced.push(' ');
-            spaced.extend(character.to_lowercase());
-        } else {
-            spaced.push(character);
+    let mut previous: Option<char> = None;
+    for character in raw.chars() {
+        let joined = previous.is_some_and(char::is_lowercase) && character.is_uppercase();
+        match joined {
+            true => {
+                spaced.push(' ');
+                spaced.extend(character.to_lowercase());
+            }
+            false => spaced.push(character),
         }
+        previous = Some(character);
     }
     Credit::role_name(&spaced)
 }
@@ -598,5 +603,12 @@ mod tests {
         let loudness = loudness(&track).unwrap();
         assert_eq!(loudness, Loudness::replay_gain(-9.0, Some(0.98)));
         assert!(super::loudness(&json!({})).is_none());
+    }
+
+    #[test]
+    fn roles_already_spaced_or_in_capitals_stay_as_they_are() {
+        assert_eq!(role("MainArtist"), "Main artist");
+        assert_eq!(role("Background Vocals"), "Background Vocals");
+        assert_eq!(role("DJ"), "DJ");
     }
 }

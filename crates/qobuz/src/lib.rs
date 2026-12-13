@@ -55,6 +55,7 @@ impl QobuzProvider {
         let Some(stored) = auth::load() else {
             return Ok(None);
         };
+        let token = stored.token.clone();
         let client = QobuzClient::new(
             Api::new(api::http()?, stored, true),
             music::UserProfile::default(),
@@ -63,10 +64,12 @@ impl QobuzProvider {
             Ok(profile) => Ok(Some(session(client, profile))),
             Err(error) if error.is::<Expired>() => {
                 log::warn!("qobuz: the stored sign-in is no longer usable: {error:#}");
-                auth::forget();
+                auth::forget_if(&token);
                 Err(error.context(SignInFailure(SignInProblem::Credentials)))
             }
-            Err(error) if music::trouble::offline(&format!("{error:#}")) => {
+            // The app keeps a session it only could not reach, and tries again once the
+            // network answers, which is the right answer for Qobuz being down too.
+            Err(error) if unreachable(&error) => {
                 Err(error.context(SignInFailure(SignInProblem::Network)))
             }
             Err(error) => Err(error),
@@ -77,7 +80,7 @@ impl QobuzProvider {
     /// stored until all of it has worked, and the password is dropped once it has been sent.
     async fn sign_in_with(username: &str, password: &str) -> Result<ProviderSession> {
         let http = api::http()?;
-        let app = app::discover(&http)
+        let app = app::discover(&music::tls::client(), app::PLAYER)
             .await
             .context("cannot start a qobuz sign-in")?;
         let (token, user) = match api::login(&http, api::BASE, &app, username, password).await {
@@ -85,7 +88,7 @@ impl QobuzProvider {
             Err(error) if error.is::<WrongPassword>() => {
                 return Err(error.context(SignInFailure(SignInProblem::Password)));
             }
-            Err(error) if music::trouble::offline(&format!("{error:#}")) => {
+            Err(error) if unreachable(&error) => {
                 return Err(error.context(SignInFailure(SignInProblem::Network)));
             }
             Err(error) => return Err(error),
@@ -194,6 +197,11 @@ fn session(client: QobuzClient, profile: music::UserProfile) -> ProviderSession 
             }),
         api,
     }
+}
+
+/// Whether a failure is Qobuz out of reach or down, rather than anything it refused.
+fn unreachable(error: &anyhow::Error) -> bool {
+    error.is::<api::Down>() || music::trouble::offline(&format!("{error:#}"))
 }
 
 /// Waits until the app closes the sign-in's input, which is how it says the listener cancelled.
