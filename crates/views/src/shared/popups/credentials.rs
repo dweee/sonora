@@ -4,9 +4,33 @@ use gpui::{
     App, AppContext as _, Entity, Focusable as _, IntoElement, RenderOnce, Window, div, prelude::*,
 };
 use i18n::t;
+use music::SignIn;
 use ui::{Button, Field, Form, Input, Modal};
 
 type Action = Rc<dyn Fn(&(), &mut Window, &mut App)>;
+
+/// Who a credentials form signs in to: the account's slug, and for a provider that is one
+/// service rather than a server of the user's own, its name and the address it always signs in
+/// at, so the form asks for the account alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Asking {
+    pub(crate) slug: &'static str,
+    service: Option<(&'static str, String)>,
+}
+
+impl Asking {
+    /// The form for the account `slug` of the provider `name`, from the credentials method the
+    /// provider offers. A method that names its address already is a service's.
+    pub(crate) fn new(slug: &'static str, name: &'static str, method: &SignIn) -> Self {
+        let service = match method {
+            SignIn::Credentials { server, .. } if !server.trim().is_empty() => {
+                Some((name, server.clone()))
+            }
+            _ => None,
+        };
+        Self { slug, service }
+    }
+}
 
 /// The fields of a sign-in to a server of the user's own: its address, the username and the
 /// password. The screen that offers the sign-in keeps them, so what is typed survives a redraw.
@@ -50,11 +74,16 @@ impl Credentials {
         }
     }
 
-    /// The address, username and password typed for the account `slug`, or `None` while one of
-    /// them is missing. A Jellyfin account may have no password, and leaving out both the
-    /// username and the password signs in to Jellyfin by Quick Connect.
-    pub(crate) fn filled(&self, slug: &str, cx: &App) -> Option<(String, String, String)> {
-        let server = self.server.read(cx).text().to_string();
+    /// The address, username and password typed for the account `asking` names, or `None`
+    /// while one of them is missing. A service's own address stands in for the one a server
+    /// asks for. A Jellyfin account may have no password, and leaving out both the username and
+    /// the password signs in to Jellyfin by Quick Connect.
+    pub(crate) fn filled(&self, asking: &Asking, cx: &App) -> Option<(String, String, String)> {
+        let slug = asking.slug;
+        let server = match &asking.service {
+            Some((_, address)) => address.clone(),
+            None => self.server.read(cx).text().to_string(),
+        };
         let username = self.username.read(cx).text().to_string();
         let password = self.password.read(cx).text().to_string();
         let jellyfin = music::credentials::kind(slug) == "jellyfin";
@@ -85,11 +114,14 @@ impl Credentials {
 }
 
 /// The dialog that asks for a server's address and the account on it. A Jellyfin server also
-/// offers Quick Connect, which needs only the address.
+/// offers Quick Connect, which needs only the address. A service that names its own address
+/// asks for the account alone.
 #[derive(IntoElement)]
 pub(crate) struct CredentialsPrompt {
     fields: Credentials,
     provider: &'static str,
+    /// The name of the service signing in, for a provider that names its own address.
+    service: Option<&'static str>,
     submit: Option<Action>,
     cancel: Option<Action>,
 }
@@ -99,15 +131,19 @@ impl CredentialsPrompt {
         Self {
             fields: fields.clone(),
             provider: "subsonic",
+            service: None,
             submit: None,
             cancel: None,
         }
     }
 
-    /// Names the provider signing in, whose title and explanation the dialog shows.
-    /// Subsonic's is the default.
-    pub(crate) fn provider(mut self, slug: &'static str) -> Self {
-        self.provider = slug;
+    /// Names the account signing in, whose title and explanation the dialog shows. Without
+    /// one the dialog is Subsonic's.
+    pub(crate) fn asking(mut self, asking: Option<&Asking>) -> Self {
+        if let Some(asking) = asking {
+            self.provider = asking.slug;
+            self.service = asking.service.as_ref().map(|(name, _)| *name);
+        }
         self
     }
 
@@ -133,13 +169,22 @@ impl RenderOnce for CredentialsPrompt {
         let Self {
             fields,
             provider,
+            service,
             submit,
             cancel,
         } = self;
         let jellyfin = music::credentials::kind(provider) == "jellyfin";
-        let (title, detail) = match jellyfin {
-            true => (t!("login-jellyfin-title"), t!("login-jellyfin-detail")),
-            false => (t!("login-server-title"), t!("login-server-detail")),
+        let (title, detail) = match (service, jellyfin) {
+            (Some(name), _) => (
+                t!("login-service-title", provider = name),
+                t!("login-service-detail", provider = name),
+            ),
+            (None, true) => (t!("login-jellyfin-title"), t!("login-jellyfin-detail")),
+            (None, false) => (t!("login-server-title"), t!("login-server-detail")),
+        };
+        let username = match service {
+            Some(_) => t!("login-email-hint"),
+            None => t!("login-username-hint"),
         };
         // the sign-in itself, which needs the password everywhere but on Jellyfin. On Jellyfin
         // empty account fields ask for Quick Connect, which keeps it in reach of Enter.
@@ -149,10 +194,11 @@ impl RenderOnce for CredentialsPrompt {
             Rc::new(move |_, window, cx| {
                 let blank = |field: &Entity<Input>| field.read(cx).text().is_empty();
                 let quick = jellyfin && blank(&fields.username) && blank(&fields.password);
-                let needed = match (jellyfin, quick) {
-                    (true, true) => vec![&fields.server],
-                    (true, false) => vec![&fields.server, &fields.username],
-                    (false, _) => vec![&fields.server, &fields.username, &fields.password],
+                let needed = match (service.is_some(), jellyfin, quick) {
+                    (true, _, _) => vec![&fields.username, &fields.password],
+                    (false, true, true) => vec![&fields.server],
+                    (false, true, false) => vec![&fields.server, &fields.username],
+                    (false, false, _) => vec![&fields.server, &fields.username, &fields.password],
                 };
                 if !fields.check(&needed, window, cx) {
                     return;
@@ -193,8 +239,12 @@ impl RenderOnce for CredentialsPrompt {
             .close_button()
             .child(
                 Form::new("server-form")
-                    .field(Field::new(&fields.server, cx).label(t!("common-server-address")))
-                    .field(Field::new(&fields.username, cx).label(t!("login-username-hint")))
+                    .when(service.is_none(), |form| {
+                        form.field(
+                            Field::new(&fields.server, cx).label(t!("common-server-address")),
+                        )
+                    })
+                    .field(Field::new(&fields.username, cx).label(username))
                     .field(Field::new(&fields.password, cx).label(t!("login-password-hint")))
                     .on_submit(move |_, window, cx| submitted(&(), window, cx))
                     .on_dismiss(dismiss.clone()),
