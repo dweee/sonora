@@ -49,12 +49,13 @@ const FIRST_SIZE: Size<Pixels> = size(px(920.), px(640.));
 const OPEN_COALESCE: Duration = Duration::from_millis(250);
 /// What makes a smaller copy of a cover from each provider's image server. Each answers only for
 /// the urls its own provider hands out, so at most one of them rewrites any url.
-const THUMBNAILS: [fn(&str, u32) -> Option<String>; 8] = [
+const THUMBNAILS: [fn(&str, u32) -> Option<String>; 9] = [
     spotify::SpotifyProvider::thumbnail_at,
     apple::AppleProvider::thumbnail_at,
     youtube::YouTubeProvider::thumbnail_at,
     tidal::TidalProvider::thumbnail_at,
     deezer::DeezerProvider::thumbnail_at,
+    qobuz::QobuzProvider::thumbnail_at,
     jellyfin::JellyfinProvider::thumbnail_at,
     plex::PlexProvider::thumbnail_at,
     subsonic::SubsonicProvider::thumbnail_at,
@@ -150,6 +151,7 @@ fn main() -> ExitCode {
             Arc::new(apple::AppleProvider::new()),
             Arc::new(tidal::TidalProvider::new()),
             Arc::new(deezer::DeezerProvider::new()),
+            Arc::new(qobuz::QobuzProvider::new()),
             Arc::new(jellyfin::JellyfinProvider::new()),
             Arc::new(plex::PlexProvider::new()),
             Arc::new(subsonic::SubsonicProvider::new()),
