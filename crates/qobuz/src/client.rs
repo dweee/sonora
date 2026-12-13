@@ -19,11 +19,8 @@ use music::{
 };
 use serde_json::{Value, json};
 
-use crate::api::{self, Api, Missing, Pager};
+use crate::api::{self, Api, Missing, NO_PLAN, Pager, UPGRADE};
 use crate::wire;
-
-/// The page that sells a plan streaming full tracks, for a listener whose account has none.
-pub(crate) const UPGRADE: &str = "https://www.qobuz.com/discover-offers";
 
 /// The levels Qobuz streams at, best first.
 pub(crate) const QUALITIES: &[Offer] = &[
@@ -61,8 +58,6 @@ const ALBUMS_PLAYED: usize = 20;
 /// How many recent stream grants are kept for the listening reports, which covers the track
 /// playing and the ones fetched ahead of it.
 const GRANTS_KEPT: usize = 16;
-/// The restriction Qobuz names when the account's plan streams no full tracks.
-const NO_PLAN: &str = "UserUncredentialed";
 
 /// A signed-in Qobuz session. Clones share one transport and one set of stream grants.
 #[derive(Clone)]
@@ -75,6 +70,10 @@ struct Inner {
     profile: Mutex<UserProfile>,
     /// What each recent stream was granted at, so a report can name the format and the blob.
     grants: Mutex<VecDeque<(String, Granted)>>,
+    /// The grant each play that started was heard under, by track. A later grant of the same
+    /// track, such as a reload at another quality, leaves it alone, so the play's end is
+    /// reported with the blob its start was.
+    playing: Mutex<HashMap<String, Granted>>,
 }
 
 /// A stream url Qobuz granted for a full track, and what it said of the stream. The url is
@@ -112,6 +111,7 @@ impl QobuzClient {
                 api,
                 profile: Mutex::new(profile),
                 grants: Mutex::new(VecDeque::new()),
+                playing: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -169,7 +169,12 @@ impl QobuzClient {
             .ask_grant(track_id, grant.format)
             .await?
             .with_context(|| format!("qobuz no longer streams {track_id} in full"))?;
-        if fresh.format != grant.format {
+        let codec =
+            |encoding: Option<Encoding>| encoding.map(|encoding| std::mem::discriminant(&encoding));
+        let other_codec = codec(fresh.encoding)
+            .zip(codec(grant.encoding))
+            .is_some_and(|(fresh, held)| fresh != held);
+        if fresh.format != grant.format || other_codec {
             bail!(
                 "qobuz now streams {track_id} as format {} rather than {}",
                 fresh.format,
@@ -414,6 +419,11 @@ impl MusicApi for QobuzClient {
         wire::cover_at(cover, CoverSize::Full)
     }
 
+    /// Whether Qobuz still takes the session's token, so the app signs in again once it does not.
+    fn alive(&self) -> bool {
+        self.api().alive()
+    }
+
     async fn profile(&self) -> Result<UserProfile> {
         Ok(lock(&self.inner.profile).clone())
     }
@@ -532,6 +542,7 @@ impl MusicApi for QobuzClient {
         let Some(granted) = self.granted(track_id) else {
             return Ok(());
         };
+        lock(&self.inner.playing).insert(track_id.to_owned(), granted.clone());
         let events = json!([{
             "user_id": number(self.user_id())?,
             "track_id": number(track_id)?,
@@ -557,8 +568,9 @@ impl MusicApi for QobuzClient {
     /// It needs the blob Qobuz handed out with the stream's url, so a stream of a url this
     /// session never asked for, or one that played for under a second, is not reported.
     async fn streamed(&self, stream: Stream) -> Result<()> {
-        let Some(blob) = self
-            .granted(&stream.track_id)
+        let started_under = lock(&self.inner.playing).remove(&stream.track_id);
+        let Some(blob) = started_under
+            .or_else(|| self.granted(&stream.track_id))
             .and_then(|granted| granted.blob)
         else {
             return Ok(());
@@ -954,7 +966,10 @@ fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
     if !url.starts_with("https://") {
         bail!("qobuz granted a stream that is not https");
     }
-    let format = answer["format_id"].as_u64().unwrap_or(asked);
+    let format = answer["format_id"]
+        .as_u64()
+        .or_else(|| answer["format_id"].as_str()?.parse().ok())
+        .unwrap_or(asked);
     let encoding = match answer["mime_type"].as_str() {
         Some("audio/flac") => answer["bit_depth"]
             .as_u64()
@@ -1267,5 +1282,64 @@ mod tests {
             .collect();
         assert_eq!(formats, ["6", "6", "6"]);
         assert_eq!(client.granted("99").unwrap().blob.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn a_format_written_as_text_is_read() {
+        let (grant, _) = read_grant(&json!({"url": "https://cdn.test/x", "format_id": "5"}), 6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.format, 5);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_in_another_codec_is_refused_even_without_a_format() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"url": "https://cdn.test/a", "format_id": 6, "mime_type": "audio/flac", "bit_depth": 16, "sampling_rate": 44.1}),
+            ),
+            (
+                200,
+                json!({"url": "https://cdn.test/b", "mime_type": "audio/mpeg"}),
+            ),
+        ]);
+        let client = client(&server);
+        let grant = client.grant("99", Quality::Lossless).await.unwrap();
+        assert!(client.renew("99", &grant).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_play_is_reported_with_the_blob_it_started_under() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"url": "https://cdn.test/a", "format_id": 27, "blob": "first"}),
+            ),
+            (200, json!({"status": "success"})),
+            (
+                200,
+                json!({"url": "https://cdn.test/b", "format_id": 6, "blob": "second"}),
+            ),
+            (200, json!({"status": "success"})),
+        ]);
+        let client = client(&server);
+        client.grant("99", Quality::HiRes).await.unwrap();
+        client.report_play("99", None).await.unwrap();
+        // the listener changes quality mid-song, so the same track is granted again
+        client.grant("99", Quality::Lossless).await.unwrap();
+        let stream = Stream {
+            track_id: "99".into(),
+            context: None,
+            started: SystemTime::UNIX_EPOCH,
+            ended: SystemTime::now(),
+            played: Duration::from_secs(30),
+            began: music::Cause::Listener,
+            stopped: music::Cause::Skipped,
+            shuffle: false,
+        };
+        client.streamed(stream).await.unwrap();
+        let sent = server.sent();
+        assert!(sent[3].contains(r#""blob":"first""#));
     }
 }

@@ -25,6 +25,14 @@ use crate::api::Expired;
 use crate::client::{Grant, QobuzClient};
 use crate::wire;
 
+/// How long a stream's server may take to accept a connection, and to send the next bytes once
+/// it has, matching the media client every other provider streams through.
+const MEDIA_CONNECT: Duration = Duration::from_secs(5);
+const MEDIA_STALL: Duration = Duration::from_secs(8);
+
+/// How many redirects a stream may take, as reqwest allows by default.
+const MEDIA_REDIRECTS: usize = 10;
+
 /// How long a track may take to arrive as far as the preroll before its load fails.
 const PRIMING: Duration = Duration::from_secs(20);
 
@@ -87,7 +95,10 @@ impl ranged::Renew for Renewal {
 /// Starts a playback engine for a session, which is what a [`music::ProviderSession`] hands
 /// the app.
 pub fn factory(client: QobuzClient) -> Arc<dyn PlaybackFactory> {
-    let media = ranged::media("qobuz", || client.http().clone());
+    let media = media().unwrap_or_else(|error| {
+        log::warn!("qobuz: cannot build the media client, streaming through another: {error:#}");
+        ranged::media("qobuz", || client.http().clone())
+    });
     engine::factory(move |_| Qobuz {
         client: client.clone(),
         media: media.clone(),
@@ -183,6 +194,12 @@ impl Fetch for Qobuz {
         loaded.stream.finished().await;
     }
 
+    /// A track fetched ahead whose download broke cannot play in full, so the engine fetches it
+    /// again when it is wanted rather than playing the opening and ending early.
+    fn spoiled(&self, loaded: &Loaded) -> bool {
+        loaded.stream.failed().is_some()
+    }
+
     fn progress(&self, loaded: &Loaded) -> Option<f32> {
         let total = loaded.stream.total().filter(|total| *total > 0)?;
         Some(loaded.stream.arrived() as f32 / total as f32)
@@ -244,6 +261,24 @@ impl Fetch for Qobuz {
         }
         Some((Decoded::trimmed(decoder, Duration::ZERO, None), at))
     }
+}
+
+/// The http client a stream's bytes come through. A signed url is a credential, so it never
+/// rides along as a `Referer`, and a redirect off https is not followed.
+fn media() -> Result<reqwest::Client> {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        match attempt.url().scheme() == "https" && attempt.previous().len() < MEDIA_REDIRECTS {
+            true => attempt.follow(),
+            false => attempt.stop(),
+        }
+    });
+    music::tls::preconfigure(reqwest::Client::builder())
+        .connect_timeout(MEDIA_CONNECT)
+        .read_timeout(MEDIA_STALL)
+        .referer(false)
+        .redirect(redirects)
+        .build()
+        .context("cannot build the qobuz media client")
 }
 
 /// A seekable decoder over the whole of a track.

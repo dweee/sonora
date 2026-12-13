@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -55,6 +56,12 @@ pub(crate) struct WrongPassword;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Down;
 
+/// The page that sells a plan streaming full tracks, for a listener whose account has none.
+pub(crate) const UPGRADE: &str = "https://www.qobuz.com/discover-offers";
+
+/// The restriction Qobuz names when the account's plan streams no full tracks.
+pub(crate) const NO_PLAN: &str = "UserUncredentialed";
+
 /// The transport every Qobuz call goes through, shared by the catalog and the player.
 pub(crate) struct Api {
     pub http: reqwest::Client,
@@ -68,6 +75,11 @@ pub(crate) struct Api {
     rotating: tokio::sync::Mutex<()>,
     /// Where the web player is read from.
     player: String,
+    /// A fresh application pair installed but not yet written back, which is written once a
+    /// request has gone through with it.
+    unsaved: AtomicBool,
+    /// Whether Qobuz has refused the token, after which the session is dead.
+    expired: AtomicBool,
     token: String,
     user_id: String,
     /// Whether a fresh application pair is written back to the stored sign-in. Only a session
@@ -89,6 +101,8 @@ impl Api {
             rotated: Mutex::new(None),
             rotating: tokio::sync::Mutex::new(()),
             player: app::PLAYER.to_owned(),
+            unsaved: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
             token: credentials.token,
             user_id: credentials.user_id,
             persist,
@@ -100,6 +114,11 @@ impl Api {
     pub fn player(mut self, player: &str) -> Self {
         self.player = player.to_owned();
         self
+    }
+
+    /// Whether Qobuz still takes the session's token, as far as any request has told.
+    pub fn alive(&self) -> bool {
+        !self.expired.load(Ordering::Relaxed)
     }
 
     pub fn user_id(&self) -> &str {
@@ -143,12 +162,32 @@ impl Api {
     /// one held and the web player has since moved on to another.
     async fn call(&self, endpoint: &str, payload: Payload<'_>) -> Result<Value> {
         let app = self.app();
-        match self.send(endpoint, payload, &app).await {
+        let answered = match self.send(endpoint, payload, &app).await {
             Err(error) if error.is::<Unsigned>() && self.rotate(&app).await => {
                 let app = self.app();
-                self.send(endpoint, payload, &app).await
+                let retried = self.send(endpoint, payload, &app).await;
+                if retried.is_ok() {
+                    self.keep_app();
+                }
+                retried
             }
             answered => answered,
+        };
+        if answered.as_ref().is_err_and(|error| error.is::<Expired>()) {
+            self.expired.store(true, Ordering::Relaxed);
+        }
+        answered
+    }
+
+    /// Writes a fresh application pair back once Qobuz has taken it, and only over this
+    /// session's own sign-in, so a session the listener has since signed out of, or replaced
+    /// with another sign-in, writes nothing back.
+    fn keep_app(&self) {
+        if !self.unsaved.swap(false, Ordering::Relaxed) || !self.persist {
+            return;
+        }
+        if let Err(error) = auth::replace(&self.token, &self.credentials()) {
+            log::warn!("qobuz: cannot keep the fresh application key: {error:#}");
         }
     }
 
@@ -199,15 +238,15 @@ impl Api {
         if self.app() != *refused {
             return true;
         }
-        {
-            let mut rotated = lock(&self.rotated);
-            if rotated.is_some_and(|at| at.elapsed() < ROTATION_PAUSE) {
-                return false;
-            }
-            *rotated = Some(Instant::now());
+        if lock(&self.rotated).is_some_and(|at| at.elapsed() < ROTATION_PAUSE) {
+            return false;
         }
         log::info!("qobuz: the application key was refused, reading the web player's again");
-        let fresh = match app::discover(&music::tls::client(), &self.player).await {
+        let read = app::discover(&music::tls::client(), &self.player).await;
+        // Stamped only once the read has finished, so a request dropped part way through it
+        // leaves the next one free to read the player again.
+        *lock(&self.rotated) = Some(Instant::now());
+        let fresh = match read {
             Ok(fresh) => fresh,
             Err(error) => {
                 log::warn!("qobuz: cannot read the web player's key: {error:#}");
@@ -218,13 +257,7 @@ impl Api {
             return false;
         }
         *lock(&self.app) = fresh;
-        // Only over this session's own sign-in, so a session the listener has since signed out
-        // of, or replaced with another sign-in, writes nothing back.
-        if self.persist
-            && let Err(error) = auth::replace(&self.token, &self.credentials())
-        {
-            log::warn!("qobuz: cannot keep the fresh application key: {error:#}");
-        }
+        self.unsaved.store(true, Ordering::Relaxed);
         true
     }
 
@@ -312,8 +345,8 @@ impl Rows {
 pub(crate) struct Pager {
     /// How many rows were taken, which is the offset of the next page.
     pub offset: usize,
-    /// The first row of the last page, which a repeated page starts with too.
-    last: Option<Value>,
+    /// The rows of the last page, which a repeated page holds again.
+    last: Vec<Value>,
 }
 
 /// What [`Pager::take`] kept of one page.
@@ -326,8 +359,7 @@ pub(crate) struct Taken {
 
 impl Pager {
     pub fn take(&mut self, page: Rows) -> Taken {
-        let first = page.items.first();
-        if first.is_some() && first == self.last.as_ref() {
+        if !page.items.is_empty() && page.items == self.last {
             log::warn!("qobuz: a listing repeated its page at row {}", self.offset);
             return Taken {
                 items: Vec::new(),
@@ -337,7 +369,7 @@ impl Pager {
         }
         let more = !page.items.is_empty() && page.more(self.offset);
         self.offset += page.items.len();
-        self.last = first.cloned();
+        self.last.clone_from(&page.items);
         Taken {
             more: more && self.offset < MOST_ROWS,
             total: page.total,
@@ -443,11 +475,11 @@ async fn answer(sent: reqwest::Result<reqwest::Response>) -> Result<Value> {
         .map_err(reqwest::Error::without_url)
         .context("cannot reach qobuz")?;
     let status = response.status();
-    let body = response
-        .bytes()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("cannot read qobuz's answer")?;
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(_) if status.is_server_error() => return Err(anyhow!(Down)),
+        Err(error) => return Err(error.without_url()).context("cannot read qobuz's answer"),
+    };
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if let Some(error) = refusal(status, &value) {
         return Err(error);
@@ -481,14 +513,21 @@ fn refusal(status: StatusCode, body: &Value) -> Option<anyhow::Error> {
         "streaming rights",
         "format",
     ]);
+    let unplanned = body["restrictions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|restriction| restriction["code"].as_str() == Some(NO_PLAN));
     Some(match (status.as_u16(), code) {
+        // a server error is Qobuz down, whatever its body goes on to say
+        (500..=599, _) | (_, 500..=599) => anyhow!(Down),
         (429, _) | (_, 429) => anyhow!(music::Throttled),
+        _ if unplanned => anyhow!(music::Unsubscribed { upgrade: UPGRADE }),
         (401, _) | (_, 401) => anyhow!(Expired),
         _ if signature => anyhow!(Unsigned),
         _ if says(&["auth token", "authentication"]) => anyhow!(Expired),
         (404, _) | (_, 404) => anyhow!(Missing),
         (403, _) | (_, 403) if unstreamable => anyhow!(Missing),
-        (500..=599, _) => anyhow!(Down),
         _ => anyhow!("qobuz refused the request with {status}, code {code}"),
     })
 }
@@ -798,13 +837,63 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_refused_token_wins_over_words_about_the_application() {
+    fn a_refused_token_wins_over_words_about_the_key() {
         let error = refusal(
             StatusCode::UNAUTHORIZED,
-            &json!({"message": "This application requires a valid session"}),
+            &json!({"message": "Invalid user auth token for this app_id"}),
         )
         .unwrap();
         assert!(error.is::<Expired>());
+    }
+
+    #[test]
+    fn a_server_error_is_qobuz_down_whatever_its_body_says() {
+        let error = refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"status": "error", "code": 401, "message": "Invalid request_sig"}),
+        )
+        .unwrap();
+        assert!(error.is::<Down>());
+        let coded = refusal(StatusCode::OK, &json!({"status": "error", "code": 503})).unwrap();
+        assert!(coded.is::<Down>());
+    }
+
+    #[test]
+    fn a_refusal_naming_no_plan_is_unsubscribed() {
+        let error = refusal(
+            StatusCode::FORBIDDEN,
+            &json!({"status": "error", "restrictions": [{"code": "UserUncredentialed"}]}),
+        )
+        .unwrap();
+        assert!(error.is::<music::Unsubscribed>());
+    }
+
+    #[tokio::test]
+    async fn a_page_that_only_starts_like_the_last_one_is_kept() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"tracks": {"items": [{"id": 1}, {"id": 2}], "total": 4}}),
+            ),
+            (
+                200,
+                json!({"tracks": {"items": [{"id": 1}, {"id": 3}], "total": 4}}),
+            ),
+        ]);
+        let rows = api(&server)
+            .all("playlist/get", "tracks", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_marks_the_session_dead() {
+        let server = Server::start(vec![(401, json!({"status": "error", "code": 401}))]);
+        let api = api(&server);
+        assert!(api.alive());
+        assert!(api.get("user/get", &[]).await.is_err());
+        assert!(!api.alive());
     }
 
     #[test]

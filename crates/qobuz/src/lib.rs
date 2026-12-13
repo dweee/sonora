@@ -80,9 +80,13 @@ impl QobuzProvider {
     /// stored until all of it has worked, and the password is dropped once it has been sent.
     async fn sign_in_with(username: &str, password: &str) -> Result<ProviderSession> {
         let http = api::http()?;
-        let app = app::discover(&music::tls::client(), app::PLAYER)
-            .await
-            .context("cannot start a qobuz sign-in")?;
+        let app = match app::discover(&music::tls::client(), app::PLAYER).await {
+            Ok(app) => app,
+            Err(error) if unreachable(&error) => {
+                return Err(error.context(SignInFailure(SignInProblem::Network)));
+            }
+            Err(error) => return Err(error.context("cannot start a qobuz sign-in")),
+        };
         let (token, user) = match api::login(&http, api::BASE, &app, username, password).await {
             Ok(signed_in) => signed_in,
             Err(error) if error.is::<WrongPassword>() => {
@@ -169,9 +173,10 @@ impl MusicProvider for QobuzProvider {
         }
         // The app cancels by closing `input`, which nothing is ever sent on.
         tokio::select! {
-            signed_in = Self::sign_in_with(username.trim(), &password) => signed_in,
+            biased;
             () = closed(&mut input) => Err(SignInFailure(SignInProblem::Cancelled))
                 .context("the qobuz sign-in was cancelled"),
+            signed_in = Self::sign_in_with(username.trim(), &password) => signed_in,
         }
     }
 

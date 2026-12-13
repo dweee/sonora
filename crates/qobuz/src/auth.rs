@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context as _, Result};
 use music::credentials;
@@ -49,25 +50,27 @@ fn path() -> PathBuf {
 }
 
 pub(crate) fn load() -> Option<Credentials> {
-    let bytes = std::fs::read(path()).ok()?;
-    read(&bytes)
+    let _file = lock();
+    read_file()
 }
 
 pub(crate) fn store(credentials: &Credentials) -> Result<()> {
-    let bytes =
-        serde_json::to_vec_pretty(credentials).context("cannot serialize qobuz credentials")?;
-    credentials::write(&path(), &bytes).context("cannot store qobuz credentials")
+    let _file = lock();
+    write_file(credentials)
 }
 
 pub(crate) fn forget() {
+    let _file = lock();
     credentials::remove(&path());
 }
 
 /// Writes `credentials` over the stored sign-in only while that is still the one holding
-/// `token`, so a session that was signed out of or replaced writes nothing back.
+/// `token`, so a session that was signed out of or replaced writes nothing back. The check and
+/// the write happen under one lock, so a sign-out or sign-in cannot land between them.
 pub(crate) fn replace(token: &str, credentials: &Credentials) -> Result<()> {
-    match load().is_some_and(|stored| stored.token == token) {
-        true => store(credentials),
+    let _file = lock();
+    match read_file().is_some_and(|stored| stored.token == token) {
+        true => write_file(credentials),
         false => Ok(()),
     }
 }
@@ -75,9 +78,27 @@ pub(crate) fn replace(token: &str, credentials: &Credentials) -> Result<()> {
 /// Forgets the stored sign-in only while it is still the one holding `token`, so a late
 /// refusal of an old token never removes a sign-in made since.
 pub(crate) fn forget_if(token: &str) {
-    if load().is_some_and(|stored| stored.token == token) {
-        forget();
+    let _file = lock();
+    if read_file().is_some_and(|stored| stored.token == token) {
+        credentials::remove(&path());
     }
+}
+
+/// Every read and write of the file goes through this, so the check-then-write of [`replace`]
+/// and [`forget_if`] is one step for every other caller.
+fn lock() -> MutexGuard<'static, ()> {
+    static FILE: Mutex<()> = Mutex::new(());
+    FILE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read_file() -> Option<Credentials> {
+    read(&std::fs::read(path()).ok()?)
+}
+
+fn write_file(credentials: &Credentials) -> Result<()> {
+    let bytes =
+        serde_json::to_vec_pretty(credentials).context("cannot serialize qobuz credentials")?;
+    credentials::write(&path(), &bytes).context("cannot store qobuz credentials")
 }
 
 /// Reads stored credentials, refusing a file that lacks any part of them.

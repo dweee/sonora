@@ -240,8 +240,14 @@ pub(crate) fn artist_picture(artist: &Value, large: bool) -> Option<String> {
 /// An artist's biography as plain text, without the HTML Qobuz writes it in.
 pub(crate) fn biography(artist: &Value) -> Option<String> {
     let biography = &artist["biography"];
-    let html = text(&biography["content"]).or_else(|| text(&biography["summary"]))?;
-    let plain = plain_text(&html);
+    // read raw, since the markup's own references are decoded once its tags are gone
+    let raw = |field: &str| {
+        biography[field]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+    };
+    let html = raw("content").or_else(|| raw("summary"))?;
+    let plain = plain_text(html);
     (!plain.is_empty()).then_some(plain)
 }
 
@@ -610,5 +616,14 @@ mod tests {
         assert_eq!(role("MainArtist"), "Main artist");
         assert_eq!(role("Background Vocals"), "Background Vocals");
         assert_eq!(role("DJ"), "DJ");
+    }
+
+    #[test]
+    fn escaped_angle_brackets_in_a_biography_are_text() {
+        let artist = json!({"biography": {"content": "<p>Love &lt;3 music &amp;amp; more</p>"}});
+        assert_eq!(
+            biography(&artist).as_deref(),
+            Some("Love <3 music &amp; more")
+        );
     }
 }
