@@ -64,6 +64,17 @@ impl Credentials {
         [&self.server, &self.username, &self.password]
     }
 
+    /// Names the account field for what `asking` signs in to, so a screen reader asks for an
+    /// email where the form does.
+    pub(crate) fn ask(&self, asking: &Asking, cx: &mut App) {
+        let name = match asking.service {
+            Some(_) => "login-email-hint",
+            None => "login-username-hint",
+        };
+        self.username
+            .update(cx, |input, cx| input.set_name(Some(name.into()), cx));
+    }
+
     /// Empties every field and clears the missing marks.
     pub(crate) fn clear(&self, cx: &mut App) {
         for field in self.all() {
@@ -275,5 +286,35 @@ impl RenderOnce for CredentialsPrompt {
                     }),
             )
             .on_dismiss(dismiss)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn credentials(server: &str) -> SignIn {
+        SignIn::Credentials {
+            server: server.into(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_method_that_names_its_address_is_a_service() {
+        let service = Asking::new("qobuz", "Qobuz", &credentials("https://www.qobuz.com"));
+        assert_eq!(
+            service.service,
+            Some(("Qobuz", "https://www.qobuz.com".to_owned()))
+        );
+        assert_eq!(
+            Asking::new("subsonic", "Subsonic", &credentials("")).service,
+            None
+        );
+        assert_eq!(
+            Asking::new("subsonic", "Subsonic", &credentials("  ")).service,
+            None
+        );
     }
 }

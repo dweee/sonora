@@ -1279,6 +1279,7 @@ impl SettingsView {
     }
 
     pub(super) fn open_credentials(&mut self, asking: Asking, cx: &mut Context<Self>) {
+        self.credentials.ask(&asking, cx);
         self.credentials_for = Some(asking);
         cx.notify();
     }

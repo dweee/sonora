@@ -451,6 +451,15 @@ impl Input {
         self
     }
 
+    /// Changes the Fluent key screen readers name the field by, for a field that asks for
+    /// something else depending on what it is shown for. Redraws only when it differs.
+    pub fn set_name(&mut self, key: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.name != key {
+            self.name = key;
+            cx.notify();
+        }
+    }
+
     /// Changes the Fluent key of the unit drawn after the text, redrawing only when it differs.
     pub fn set_suffix(&mut self, key: Option<SharedString>, cx: &mut Context<Self>) {
         if self.suffix != key {
