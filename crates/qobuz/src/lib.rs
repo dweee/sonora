@@ -1,4 +1,4 @@
-//! Qobuz: sign-in with the account's email and password, catalog and library over the
+//! Qobuz: browser sign-in, catalog and library over the
 //! `api.json/0.2` Qobuz's own players use, and playback of a subscriber's catalog at the best
 //! quality the plan holds, up to 24-bit FLAC at 192 kHz.
 //!
@@ -10,6 +10,7 @@
 mod api;
 mod app;
 mod auth;
+mod browser;
 mod client;
 mod links;
 mod playback;
@@ -135,6 +136,9 @@ impl MusicProvider for QobuzProvider {
 
     /// The form names Qobuz's own address, so it asks for the email and password alone.
     fn sign_in_options(&self) -> Vec<SignIn> {
+        if music::challenge::available() {
+            return vec![SignIn::Default];
+        }
         vec![SignIn::Credentials {
             server: SERVICE.to_owned(),
             username: String::new(),
@@ -161,6 +165,13 @@ impl MusicProvider for QobuzProvider {
         _prompt: PromptSink,
         mut input: InputSource,
     ) -> Result<ProviderSession> {
+        if matches!(method, SignIn::Default) {
+            return tokio::select! {
+                biased;
+                () = closed(&mut input) => Err(SignInFailure(SignInProblem::Cancelled).into()),
+                result = browser::sign_in() => result,
+            };
+        }
         let SignIn::Credentials {
             username, password, ..
         } = method

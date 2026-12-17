@@ -427,6 +427,33 @@ impl fmt::Display for Down {
 
 impl std::error::Error for Down {}
 
+/// Redeems the browser's one-time code. Only the returned session goes into the vault.
+pub(crate) async fn exchange(
+    http: &reqwest::Client,
+    base: &str,
+    app: App,
+    code: &str,
+    key: &str,
+) -> Result<Credentials> {
+    let request = http
+        .get(format!("{base}oauth/callback"))
+        .timeout(TIMEOUT)
+        .header("X-App-Id", &app.id)
+        .query(&[("code", code), ("private_key", key)]);
+    let value = answer(request.send().await).await?;
+    let token = value["token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .context("qobuz returned no browser session")?
+        .to_owned();
+    let user_id = crate::wire::id(&value["user_id"]).context("qobuz returned no account id")?;
+    Ok(Credentials {
+        app,
+        token,
+        user_id,
+    })
+}
+
 /// Logs in with an email or username and a password, which goes out hashed the way Qobuz's own
 /// players send it, in the body rather than the url. Answers the token and the user record.
 pub(crate) async fn login(
@@ -744,6 +771,27 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!format!("{error:#}").contains("fixture-token"));
+    }
+
+    #[tokio::test]
+    async fn browser_callback_uses_the_code_and_returns_the_account() {
+        crypto();
+        let server = Server::start(vec![(200, json!({"user_id": 57, "token": "session"}))]);
+        let grant = exchange(
+            &http().unwrap(),
+            &server.base,
+            credentials().app,
+            "one+use",
+            "fixture",
+        )
+        .await
+        .unwrap();
+        assert_eq!(grant.user_id, "57");
+        assert_eq!(grant.token, "session");
+        let sent = server.sent();
+        assert!(sent[0].starts_with("GET /oauth/callback?"));
+        assert_eq!(query(&sent[0])["code"], "one+use");
+        assert_eq!(query(&sent[0])["private_key"], "fixture");
     }
 
     #[tokio::test]

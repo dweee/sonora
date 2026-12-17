@@ -25,6 +25,20 @@ const PADDING: usize = 44;
 /// carries no credentials, since the player is public.
 pub(crate) async fn discover(http: &reqwest::Client, player: &str) -> Result<App> {
     let player = player.trim_end_matches('/');
+    read_bundle(&bundle(http, player).await?)
+}
+
+/// Reads the callback parameter from the same player release as the app id.
+/// It is used once and never included in the stored account.
+pub(crate) async fn browser_app(http: &reqwest::Client) -> Result<(App, String)> {
+    let source = bundle(http, PLAYER).await?;
+    let key = between(&source, r#".authenticate({privateKey:""#, "\"")
+        .filter(|key| !key.is_empty())
+        .context("cannot read the qobuz callback configuration")?;
+    Ok((read_bundle(&source)?, key.to_owned()))
+}
+
+async fn bundle(http: &reqwest::Client, player: &str) -> Result<String> {
     let page = fetch(http, &format!("{player}/login"))
         .await
         .context("cannot load the qobuz web player")?;
@@ -32,7 +46,7 @@ pub(crate) async fn discover(http: &reqwest::Client, player: &str) -> Result<App
     let bundle = fetch(http, &format!("{player}{script}"))
         .await
         .context("cannot load the qobuz web player's script")?;
-    read_bundle(&bundle)
+    Ok(bundle)
 }
 
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
