@@ -444,6 +444,7 @@ pub(crate) async fn login(
         .form(&[
             ("username", username),
             ("password", hashed.as_str()),
+            ("device_manufacturer_id", "sonora"),
             ("app_id", app.id.as_str()),
         ]);
     let answer = match answer(request.send().await).await {
@@ -523,6 +524,9 @@ fn refusal(status: StatusCode, body: &Value) -> Option<anyhow::Error> {
         (500..=599, _) | (_, 500..=599) => anyhow!(Down),
         (429, _) | (_, 429) => anyhow!(music::Throttled),
         _ if unplanned => anyhow!(music::Unsubscribed { upgrade: UPGRADE }),
+        _ if says(&["invalid app_id", "invalid app id", "invalid application id"]) => {
+            anyhow!(Unsigned)
+        }
         (401, _) | (_, 401) => anyhow!(Expired),
         _ if signature => anyhow!(Unsigned),
         _ if says(&["auth token", "authentication"]) => anyhow!(Expired),
@@ -765,8 +769,26 @@ pub(crate) mod tests {
         assert!(sent[0].starts_with("POST /user/login "));
         let hashed = hex(&Md5::digest(b"private-password"));
         assert!(sent[0].contains(&format!("password={hashed}")));
+        assert!(sent[0].contains("device_manufacturer_id=sonora"));
         assert!(!sent[0].contains("private-password"));
         assert!(!sent[0].lines().next().unwrap().contains(&hashed));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_app_id_is_not_a_password_failure() {
+        crypto();
+        let server = Server::start(vec![(401, json!({"message": "Invalid app_id"}))]);
+        let error = login(
+            &reqwest::Client::new(),
+            &server.base,
+            &credentials().app,
+            "me",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<Unsigned>());
+        assert!(!error.is::<WrongPassword>());
     }
 
     #[tokio::test]
