@@ -80,6 +80,11 @@ fn turn() -> &'static tokio::sync::Mutex<()> {
     TURN.get_or_init(tokio::sync::Mutex::default)
 }
 
+/// Whether the app can show a browser challenge for an interactive sign-in.
+pub fn available() -> bool {
+    SERVED.load(Ordering::Relaxed)
+}
+
 /// Records that the app can open challenge windows. Until it does, [`pass`] answers none at once,
 /// as a headless run must never wait on a window nobody shows.
 pub fn serve() {
@@ -89,7 +94,7 @@ pub fn serve() {
 /// Puts `challenge` in front of the listener and waits for them, up to five minutes. Answers the
 /// `Cookie` header of the challenge's domain once the proof cookie is there, or none.
 pub async fn pass(challenge: Challenge) -> Option<String> {
-    if !SERVED.load(Ordering::Relaxed) {
+    if !available() {
         return None;
     }
     let _turn = turn().lock().await;
