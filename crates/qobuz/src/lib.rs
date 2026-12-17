@@ -1,4 +1,4 @@
-//! Qobuz: browser sign-in, catalog and library over the
+//! Qobuz: sign-in with the account's email and password, catalog and library over the
 //! `api.json/0.2` Qobuz's own players use, and playback of a subscriber's catalog at the best
 //! quality the plan holds, up to 24-bit FLAC at 192 kHz.
 //!
@@ -10,7 +10,6 @@
 mod api;
 mod app;
 mod auth;
-mod browser;
 mod client;
 mod links;
 mod playback;
@@ -81,13 +80,14 @@ impl QobuzProvider {
     /// stored until all of it has worked, and the password is dropped once it has been sent.
     async fn sign_in_with(username: &str, password: &str) -> Result<ProviderSession> {
         let http = api::http()?;
-        let app = match app::discover(&music::tls::client(), app::PLAYER).await {
+        let app = match app::discover(&http, app::PLAYER).await {
             Ok(app) => app,
             Err(error) if unreachable(&error) => {
                 return Err(error.context(SignInFailure(SignInProblem::Network)));
             }
             Err(error) => return Err(error.context("cannot start a qobuz sign-in")),
         };
+        log::debug!("qobuz: starting direct sign-in");
         let (token, user) = match api::login(&http, api::BASE, &app, username, password).await {
             Ok(signed_in) => signed_in,
             Err(error) if error.is::<WrongPassword>() => {
@@ -105,6 +105,7 @@ impl QobuzProvider {
             user_id: profile.id.clone(),
         };
         auth::store(&credentials)?;
+        log::debug!("qobuz: direct sign-in complete");
         let client = QobuzClient::new(Api::new(http, credentials, true), profile.clone());
         Ok(session(client, profile))
     }
@@ -136,9 +137,6 @@ impl MusicProvider for QobuzProvider {
 
     /// The form names Qobuz's own address, so it asks for the email and password alone.
     fn sign_in_options(&self) -> Vec<SignIn> {
-        if music::challenge::available() {
-            return vec![SignIn::Default];
-        }
         vec![SignIn::Credentials {
             server: SERVICE.to_owned(),
             username: String::new(),
@@ -165,13 +163,6 @@ impl MusicProvider for QobuzProvider {
         _prompt: PromptSink,
         mut input: InputSource,
     ) -> Result<ProviderSession> {
-        if matches!(method, SignIn::Default) {
-            return tokio::select! {
-                biased;
-                () = closed(&mut input) => Err(SignInFailure(SignInProblem::Cancelled).into()),
-                result = browser::sign_in() => result,
-            };
-        }
         let SignIn::Credentials {
             username, password, ..
         } = method
