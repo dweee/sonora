@@ -27,7 +27,9 @@ struct Open {
 
 impl Challenges {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        music::challenge::serve();
+        if webview::supported() {
+            music::challenge::serve();
+        }
         let mut this = Self {
             open: None,
             task: None,

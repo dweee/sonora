@@ -427,6 +427,33 @@ impl fmt::Display for Down {
 
 impl std::error::Error for Down {}
 
+/// Redeems the browser's one-time code. Only the returned session goes into the vault.
+pub(crate) async fn exchange(
+    http: &reqwest::Client,
+    base: &str,
+    app: App,
+    code: &str,
+    key: &str,
+) -> Result<Credentials> {
+    let request = http
+        .get(format!("{base}oauth/callback"))
+        .timeout(TIMEOUT)
+        .header("X-App-Id", &app.id)
+        .query(&[("code", code), ("private_key", key)]);
+    let value = answer(request.send().await).await?;
+    let token = value["token"]
+        .as_str()
+        .filter(|token| !token.is_empty())
+        .context("qobuz returned no browser session")?
+        .to_owned();
+    let user_id = crate::wire::id(&value["user_id"]).context("qobuz returned no account id")?;
+    Ok(Credentials {
+        app,
+        token,
+        user_id,
+    })
+}
+
 /// Logs in with an email or username and a password, which goes out hashed the way Qobuz's own
 /// players send it, in the body rather than the url. Answers the token and the user record.
 pub(crate) async fn login(
@@ -445,9 +472,14 @@ pub(crate) async fn login(
             ("username", username),
             ("password", hashed.as_str()),
             ("app_id", app.id.as_str()),
+            ("device_manufacturer_id", "sonora"),
         ]);
     let answer = match answer(request.send().await).await {
-        Err(error) if error.is::<Expired>() => return Err(error.context(WrongPassword)),
+        Err(error) if error.is::<Expired>() => {
+            return Err(anyhow!(
+                "qobuz refused direct login without confirming a password error"
+            ));
+        }
         answered => answered?,
     };
     let token = answer["user_auth_token"]
@@ -462,6 +494,11 @@ pub(crate) async fn login(
 /// rides in a header a redirect to another host would hand over.
 pub(crate) fn http() -> Result<reqwest::Client> {
     music::tls::preconfigure(reqwest::Client::builder())
+        .user_agent(concat!(
+            "Sonora/",
+            env!("CARGO_PKG_VERSION"),
+            " (Qobuz client)"
+        ))
         .connect_timeout(CONNECT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -523,6 +560,16 @@ fn refusal(status: StatusCode, body: &Value) -> Option<anyhow::Error> {
         (500..=599, _) | (_, 500..=599) => anyhow!(Down),
         (429, _) | (_, 429) => anyhow!(music::Throttled),
         _ if unplanned => anyhow!(music::Unsubscribed { upgrade: UPGRADE }),
+        _ if says(&["invalid app_id", "invalid app id", "invalid application id"]) => {
+            anyhow!(Unsigned)
+        }
+        _ if says(&[
+            "invalid username/email and password",
+            "invalid username or password",
+        ]) =>
+        {
+            anyhow!(WrongPassword)
+        }
         (401, _) | (_, 401) => anyhow!(Expired),
         _ if signature => anyhow!(Unsigned),
         _ if says(&["auth token", "authentication"]) => anyhow!(Expired),
@@ -743,6 +790,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn browser_callback_uses_the_code_and_returns_the_account() {
+        crypto();
+        let server = Server::start(vec![(200, json!({"user_id": 57, "token": "session"}))]);
+        let grant = exchange(
+            &http().unwrap(),
+            &server.base,
+            credentials().app,
+            "one+use",
+            "fixture",
+        )
+        .await
+        .unwrap();
+        assert_eq!(grant.user_id, "57");
+        assert_eq!(grant.token, "session");
+        let sent = server.sent();
+        assert!(sent[0].starts_with("GET /oauth/callback?"));
+        assert_eq!(query(&sent[0])["code"], "one+use");
+        assert_eq!(query(&sent[0])["private_key"], "fixture");
+    }
+
+    #[tokio::test]
     async fn the_password_goes_out_hashed_in_the_body() {
         crypto();
         let server = Server::start(vec![(
@@ -751,10 +819,10 @@ pub(crate) mod tests {
         )]);
         let app = credentials().app;
         let (token, user) = login(
-            &reqwest::Client::new(),
+            &http().unwrap(),
             &server.base,
             &app,
-            "me@example.test",
+            "me+test@example.test",
             "private-password",
         )
         .await
@@ -763,10 +831,62 @@ pub(crate) mod tests {
         assert_eq!(user["id"], 57);
         let sent = server.sent();
         assert!(sent[0].starts_with("POST /user/login "));
+        let headers = sent[0]
+            .split_once("\r\n\r\n")
+            .unwrap()
+            .0
+            .to_ascii_lowercase();
+        assert!(headers.contains("user-agent: sonora/"));
+        assert!(headers.contains(&format!("x-app-id: {}", app.id)));
+        assert!(headers.contains("content-type: application/x-www-form-urlencoded"));
         let hashed = hex(&Md5::digest(b"private-password"));
-        assert!(sent[0].contains(&format!("password={hashed}")));
+        let body = sent[0].split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            body,
+            format!(
+                "username=me%2Btest%40example.test&password={hashed}&app_id={}&device_manufacturer_id=sonora",
+                app.id
+            )
+        );
         assert!(!sent[0].contains("private-password"));
         assert!(!sent[0].lines().next().unwrap().contains(&hashed));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_app_id_is_not_a_password_failure() {
+        crypto();
+        let server = Server::start(vec![(401, json!({"message": "Invalid app_id"}))]);
+        let error = login(
+            &reqwest::Client::new(),
+            &server.base,
+            &credentials().app,
+            "me",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<Unsigned>());
+        assert!(!error.is::<WrongPassword>());
+    }
+
+    #[tokio::test]
+    async fn a_generic_login_refusal_does_not_blame_the_password() {
+        crypto();
+        let server = Server::start(vec![(
+            401,
+            json!({"message":"User authentication is required."}),
+        )]);
+        let error = login(
+            &http().unwrap(),
+            &server.base,
+            &credentials().app,
+            "me",
+            "test",
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.is::<WrongPassword>());
+        assert!(!error.is::<Expired>());
     }
 
     #[tokio::test]
@@ -952,5 +1072,64 @@ pub(crate) mod tests {
             signature("track/getFileUrl", &fields, &retried["request_ts"], key)
         );
         assert_eq!(api.credentials().app.id, "7654321");
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    /// Check the live player's configuration parser without submitting account details.
+    #[tokio::test]
+    #[ignore = "contacts the live Qobuz web player"]
+    async fn qobuz_discovery_probe() -> Result<()> {
+        tests::crypto();
+        app::discover(&http()?, app::PLAYER).await?;
+        Ok(())
+    }
+
+    /// Exercise the production login request in a terminal without reading or writing the vault.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "interactive Qobuz account check, run with --ignored --nocapture"]
+    async fn qobuz_login_probe() -> Result<()> {
+        use std::process::{Command, Stdio};
+
+        tests::crypto();
+        let http = http()?;
+        let app = app::discover(&http, app::PLAYER).await?;
+        eprintln!("Qobuz app discovery succeeded. Enter your email:");
+        let mut email = String::new();
+        std::io::stdin().read_line(&mut email)?;
+        anyhow::ensure!(!email.trim().is_empty(), "missing email");
+        let prompt = Command::new("systemd-ask-password")
+            .args(["--timeout=120", "Qobuz password"])
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()?;
+        anyhow::ensure!(prompt.status.success(), "password prompt cancelled");
+        let input = std::str::from_utf8(&prompt.stdout)?;
+        let password = input.strip_suffix('\n').unwrap_or(input);
+        anyhow::ensure!(!password.is_empty(), "missing password");
+        let (token, user) = login(&http, BASE, &app, email.trim(), password).await?;
+        anyhow::ensure!(crate::wire::profile(&user).is_some(), "no account returned");
+        eprintln!("Qobuz accepted direct login. No session saved.");
+        let request = http
+            .get(format!("{BASE}catalog/search"))
+            .timeout(TIMEOUT)
+            .header("X-App-Id", &app.id)
+            .header("X-User-Auth-Token", token)
+            .query(&[("query", "Bach"), ("limit", "1")]);
+        let reply = answer(request.send().await)
+            .await
+            .context("authenticated search failed")?;
+        anyhow::ensure!(
+            reply["tracks"]["items"]
+                .as_array()
+                .is_some_and(|tracks| !tracks.is_empty()),
+            "no catalog tracks returned"
+        );
+        eprintln!("Authenticated catalog search succeeded.");
+        Ok(())
     }
 }
