@@ -196,13 +196,6 @@ impl CredentialsPrompt {
         self
     }
 
-    /// Names the provider signing in, whose title and explanation the dialog shows.
-    /// Subsonic's is the default.
-    pub(crate) fn provider(mut self, slug: &'static str) -> Self {
-        self.provider = slug;
-        self
-    }
-
     /// Edits a stored sign-in instead of making a new one, so the password may stay empty to
     /// keep the stored one and the button saves rather than signs in.
     pub(crate) fn editing(mut self, editing: bool) -> Self {

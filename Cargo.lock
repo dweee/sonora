@@ -6085,7 +6085,7 @@ dependencies = [
  "base64 0.23.1",
  "engine",
  "futures",
- "jiff 1.0.3",
+ "jiff 1.1.1",
  "log",
  "md-5",
  "music",
