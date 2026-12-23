@@ -14,7 +14,9 @@
   "protected_paths": [
     "flake.nix",
     "flake.lock",
-    "packaging/nix/**"
+    "packaging/nix/**",
+    "scripts/install-licenses.sh",
+    "crates/qobuz/**"
   ],
   "matrix": [
     {
