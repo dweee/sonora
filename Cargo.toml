@@ -182,6 +182,10 @@ reqwest = { version = "0.13", default-features = false, features = [
 qrcodegen = "1"
 raw-window-handle = "0.6"
 resvg = { version = "0.49", default-features = false }
+rodio = { version = "0.22", default-features = false, features = [
+    "playback",
+    "experimental",
+] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
