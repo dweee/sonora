@@ -1,0 +1,26 @@
+name: Sync and test upstream
+'on':
+  schedule:
+  - cron: "23 */6 * * *"
+  workflow_dispatch: null
+  repository_dispatch:
+    types:
+    - upstream-updated
+permissions: {}
+jobs:
+  upstream:
+    if: ${{ vars.GUARDED_UPSTREAM_SYNC_ENABLED == 'true' }}
+    permissions:
+      statuses: write
+      id-token: write
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+    uses: dweee/dave-fork-ci/.github/workflows/upstream-sync.yml@8e67901d6a0e8feaaf518a17bcde23bd825c7b88
+    with:
+      tool-repository: dweee/dave-fork-ci
+      tool-revision: 8e67901d6a0e8feaaf518a17bcde23bd825c7b88
+      auto-merge: ${{ vars.FORK_CI_AUTO_MERGE == 'true' && vars.NIKS3_PUSH_ENABLED == 'true' }}
+      cache: false

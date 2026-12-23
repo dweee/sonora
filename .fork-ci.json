@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "upstream": "sonorahq/sonora",
+  "branch": "main",
+  "track": "branch",
+  "author": {
+    "name": "dave",
+    "email": "git@d.monke.fail"
+  },
+  "required_paths": [
+    "flake.nix",
+    "flake.lock"
+  ],
+  "protected_paths": [
+    "flake.nix",
+    "flake.lock",
+    "packaging/nix/**"
+  ],
+  "matrix": [
+    {
+      "system": "x86_64-linux",
+      "packages": [
+        "sonora"
+      ],
+      "checks": []
+    }
+  ]
+}
