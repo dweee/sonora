@@ -284,6 +284,29 @@ pub struct Current {
     /// The collection the track was queued from, `None` when it was queued on its own.
     #[serde(default)]
     pub origin: Option<Origin>,
+    /// How the track sounds here, `None` while another device plays it and while no player
+    /// is up.
+    #[serde(default)]
+    pub audio: Option<Box<Audio>>,
+}
+
+/// The track's way from its source to the output device, as `sonora current` prints it. Whatever
+/// is not known is `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Audio {
+    /// `flac`, `alac`, `pcm`, `aac`, `vorbis`, `mp3` or `opus`.
+    pub codec: Option<String>,
+    /// The rate the track decodes to, in hertz.
+    pub sample_rate: Option<u32>,
+    /// Only a lossless codec has one.
+    pub bit_depth: Option<u8>,
+    /// The bit rate of a lossy codec, in kilobits a second.
+    pub bitrate: Option<u32>,
+    /// Whether the server converted its file before sending it. `None` for a service that
+    /// streams its own encodes.
+    pub transcoded: Option<bool>,
+    /// The device the sound plays on, by the name the app shows.
+    pub output_device: Option<String>,
 }
 
 /// A collection a track plays from, as `sonora current` prints it.
@@ -311,6 +334,8 @@ pub enum OriginKind {
     PlaylistRadio,
     /// The radio of the artist the id names.
     ArtistRadio,
+    /// A station of the provider's own, which plays on without end.
+    Station,
     /// The liked songs of the library.
     Liked,
     /// The local library.

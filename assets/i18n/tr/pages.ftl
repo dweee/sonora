@@ -1,6 +1,7 @@
 members-title = Üyeler
 members-empty = Seninle birlikte kimlerin dinlediğini görmek için bir oturum başlat ya da bir oturuma katıl
 members-picked = Şu an çalan şarkıyı sıraya ekledi
+members-listens-on = { $name }, { $service } üzerinden dinliyor
 
 # login
 login-restoring = Kayıtlı oturumun denetleniyor…
@@ -192,17 +193,29 @@ search-saved =
 
 # song page
 song-eyebrow = Şarkı
-song-about = Bu şarkı hakkında
-song-album = Albüm
+song-view-album = Albümü gör
+song-on-album = { $album } albümünde
+song-similar = Benzer şarkılar
+song-waveform = Dalga biçimi
+song-yours = Sana özel
+song-yours-plays = { $count ->
+    [one] Bir kez çalındı
+   *[other] { $count } kez çalındı
+}
+song-yours-liked = Beğenme tarihi: { $date }
+song-yours-playlists = { $count ->
+    [one] Çalma listende
+   *[other] Çalma listelerinde
+}
+song-show-in-folder = Klasörde göster
 song-album-artist = Albüm sanatçısı
-song-released = Yayınlanma
-song-streams = Dinlenme
+song-streams-count = { $count ->
+    [one] { $shown } dinlenme
+   *[other] { $shown } dinlenme
+}
 song-description = Açıklama
 song-position = Sıra
 song-label = Etiket
-song-popularity = Popülerlik
-song-disc-track = Disk { $disc }, parça { $track }
-song-track = Parça { $track }
 song-credits = Katkıda bulunanlar
 song-performed-by = Seslendiren
 song-credits-performance = İcracılar
@@ -236,16 +249,10 @@ song-role-soloist = Solist
 song-role-choir = Koro
 song-role-chorus-master = Koro şefi
 song-role-concertmaster = Konzertmeister
-song-details = Türler ve ayrıntılar
-song-genres = Türler
 song-tempo = Tempo
-song-moods = Ruh hâlleri
-song-tags = Etiketler
 song-language = Dil
-song-content = İçerik
 song-explicit = Müstehcen
 song-local = Yerel dosya
-song-clean = Temiz
 artist-about = Sanatçı hakkında
 artist-about-fallback = Sanatçının popüler şarkılarını ve yayınlarını keşfet.
 artist-about-open = Sanatçıya git

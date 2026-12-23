@@ -30,6 +30,9 @@ menu-move-to-folder = Move to folder
 menu-folder-top = No folder
 menu-view-details = View details
 menu-copy-link = Copy link
+menu-copy-link-universal = Sonora
+menu-copy-link-universal-hint = Opens on any service through sono.rs
+menu-copy-local-path = Local path
 menu-select-all = Select all
 menu-remove-from-queue = Remove from queue
 menu-export-playlist = Export playlist…
@@ -40,6 +43,7 @@ menu-make-playlist-private = Make private
 menu-play-artist = Play artist
 menu-play-album = Play album
 menu-play-playlist = Play playlist
+menu-play-station = Play station
 
 # playlist editor
 menu-copy-link-none = This has no link to share
@@ -179,7 +183,7 @@ confirm-delete-track-files = { $count ->
    *[other] The { $count } files will be permanently deleted from disk. This cannot be undone.
     }
 confirm-uninstall-widevine-title = Uninstall the Widevine module?
-confirm-uninstall-widevine = Sonora deletes the copy it downloaded from Google. Apple Music tracks and label releases on SoundCloud stop playing until it is downloaded again.
+confirm-uninstall-widevine = Sonora deletes the copy it downloaded from Google. { -protected-tracks } stop playing until it is downloaded again.
 confirm-remove-soloist-title = Remove Soloist?
 confirm-remove-soloist = Sonora deletes the Soloist program, your API key and its sign-in. Spotify goes back to the built-in player.
 confirm-remove-downloads-title = Remove all downloads?

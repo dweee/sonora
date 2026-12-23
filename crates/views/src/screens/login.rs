@@ -155,20 +155,12 @@ impl LoginView {
         let Some(asking) = self.credentials_for.clone() else {
             return;
         };
-        let Some((server, username, password)) = self.credentials.filled(&asking, cx) else {
+        let Some(method) = self.credentials.filled(&asking, false, cx) else {
             return;
         };
         let slug = asking.slug;
         self.clear_credentials(cx);
-        self.start(
-            slug,
-            SignIn::Credentials {
-                server,
-                username,
-                password,
-            },
-            cx,
-        );
+        self.start(slug, method, cx);
     }
 
     fn start(&mut self, slug: &'static str, method: SignIn, cx: &mut Context<Self>) {

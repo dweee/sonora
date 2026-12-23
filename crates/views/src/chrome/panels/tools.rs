@@ -4,14 +4,24 @@
 
 use gpui::{App, Window};
 use input::{
-    OpenSearch, ShowMembers, ToggleComments, ToggleFullscreen, ToggleLyrics, TogglePowerbar,
-    ToggleQueue,
+    OpenMiniPlayer, OpenSearch, ShowMembers, ToggleComments, ToggleFullscreen, ToggleLyrics,
+    TogglePowerbar, ToggleQueue,
 };
 use router::{Destination, LibraryTab, NavEntry, SettingsPage, navigate, open_settings};
-use state::{Item, SideTab, Sonora};
+use state::{Item, SideTab, Slot, Sonora};
 
 use crate::chrome::SidebarRight;
 use crate::shared::nav::{any_stations, entry_offered};
+
+/// How an item draws in a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The button every slot draws its items as, in the slot's own variant.
+    Button,
+    /// A field showing the Fluent key `hint` until something is typed in it. The bar that holds
+    /// it draws the working field and arranging draws it still, at the same size.
+    Field { hint: &'static str },
+}
 
 /// One kind of item a bar can hold. A page item only names its page and the rest follows from
 /// it, while an item that does something else says what a press does and when it is lit.
@@ -50,10 +60,23 @@ pub(crate) trait Tool {
         true
     }
 
+    /// Whether the item stays beside the leave button while the fullscreen player covers the
+    /// bar's end slot. The right panel's tabs and the Sessions picker have places of their own
+    /// there.
+    fn follows_fullscreen(&self) -> bool {
+        true
+    }
+
     /// Whether the bars draw the working item through [`Tool::press`]. A separator is a rule,
     /// and an item with state of its own is drawn by its bar.
     fn pressable(&self) -> bool {
         true
+    }
+
+    /// How the item draws in `slot`. An item that looks other than the slot's own buttons there
+    /// says so here, and the bars, their tiles and the drag that arranges them all follow it.
+    fn look(&self, _slot: Slot) -> Look {
+        Look::Button
     }
 
     /// What a press does. A page item opens its page.
@@ -83,6 +106,7 @@ pub(crate) fn tool(item: Item) -> &'static dyn Tool {
         Item::Forward => &Forward,
         Item::Refresh => &Refresh,
         Item::Fullscreen => &Fullscreen,
+        Item::MiniPlayer => &MiniPlayer,
         Item::Lyrics => &Side(SideTab::Lyrics),
         Item::Queue => &Side(SideTab::Queue),
         Item::Members => &Side(SideTab::Members),
@@ -109,7 +133,8 @@ impl Tool for Home {
     }
 }
 
-/// The search page, which opens with its field focused.
+/// The search page, which opens with its field focused. In the middle of the title bar it is the
+/// search field itself.
 struct Search;
 
 impl Tool for Search {
@@ -127,6 +152,15 @@ impl Tool for Search {
 
     fn press(&self, window: &mut Window, cx: &mut App) {
         window.dispatch_action(Box::new(OpenSearch), cx);
+    }
+
+    fn look(&self, slot: Slot) -> Look {
+        match slot {
+            Slot::TitleCenter => Look::Field {
+                hint: "search-placeholder",
+            },
+            _ => Look::Button,
+        }
     }
 }
 
@@ -346,6 +380,23 @@ impl Tool for Fullscreen {
     }
 }
 
+/// Opens the always-on-top mini player window.
+struct MiniPlayer;
+
+impl Tool for MiniPlayer {
+    fn label(&self) -> &'static str {
+        "mini-player-new"
+    }
+
+    fn icon(&self) -> &'static str {
+        "icons/picture-in-picture-2.svg"
+    }
+
+    fn press(&self, window: &mut Window, cx: &mut App) {
+        window.dispatch_action(Box::new(OpenMiniPlayer), cx);
+    }
+}
+
 /// A tab of the right panel, shown only while the window has room for the panel.
 struct Side(SideTab);
 
@@ -385,6 +436,10 @@ impl Tool for Side {
         Some(settings.sidebar_right_open() && settings.sidebar_right_tab() == self.0)
     }
 
+    fn follows_fullscreen(&self) -> bool {
+        false
+    }
+
     fn press(&self, window: &mut Window, cx: &mut App) {
         match self.0 {
             SideTab::Lyrics => window.dispatch_action(Box::new(ToggleLyrics), cx),
@@ -413,13 +468,17 @@ impl Tool for Sessions {
         sonora.devices.read(cx).available() || sonora.listening.read(cx).available(cx)
     }
 
+    fn follows_fullscreen(&self) -> bool {
+        false
+    }
+
     fn on(&self, cx: &App) -> Option<bool> {
         let sonora = Sonora::global(cx);
         let devices = sonora.devices.read(cx);
         let connect = devices.available();
         Some(
             sonora.listening.read(cx).room().is_some()
-                || (connect && (devices.jam().is_some() || devices.elsewhere().is_some())),
+                || (connect && (devices.jam().is_some() || devices.away().is_some())),
         )
     }
 

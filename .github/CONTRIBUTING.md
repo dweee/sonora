@@ -1,7 +1,7 @@
 # Contributing to Sonora
 
-Before you build a feature, read the [vision](https://sonorahq.org/docs/vision) and the
-[roadmap](https://sonorahq.org/docs/roadmap). When unsure, please open an issue first.
+Before you build a feature, read the [vision](https://sonorahq.org/docs/vision). When
+unsure, please open an issue first.
 We hate closing pull requests for changes that don't align with the vision as much as
 you do.
 
@@ -32,6 +32,10 @@ that gpui pins, currently 0.7.10.
 
 Run `cargo fmt`, `cargo test --workspace` and `cargo clippy --workspace --all-targets` before you
 open a pull request.
+
+The providers, playback, lyrics and everything else without an interface live in
+[sonora-core](https://github.com/sonorahq/sonora-core), which the phone apps use too. A change there
+goes to that repository first. `AGENTS.md` says how to try it in the app before it lands.
 
 ## Pull requests
 

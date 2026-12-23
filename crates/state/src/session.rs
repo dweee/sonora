@@ -5,65 +5,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Error;
+use archive::catalog::CatalogSource;
 use gpui::{Context, Entity, EventEmitter, Task};
 use i18n::t;
+use logic::session::{BACKOFF, Failure, HEARTBEAT, offline_mode};
 use music::features::{AccountPages, Downloads, Qualities};
 use music::link::Linked;
 use music::{
     Catalog, Features, ItemId, Libraries, Library, MusicApi, MusicProvider, Offer, PlaybackFactory,
-    PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn, SignInFailure,
-    SignInProblem, SignInPrompt, Track, TrackId, UserProfile,
+    PromptSink, ProviderSession, ScanDepth, ScanReport, Shape, SignIn, SignInProblem, SignInPrompt,
+    Track, TrackId, UserProfile,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::AbortHandle;
 
-use crate::catalog::CatalogSource;
 use crate::settings::AppSettings;
 use crate::{Io, Network, Outcome, Scan, Shelf, Target, Toast, Toasts, join};
-
-const HEARTBEAT: Duration = Duration::from_secs(30);
 /// How often the sign-in window is asked whether the user is through.
 const WINDOW_POLL: Duration = Duration::from_millis(300);
-const BACKOFF: [Duration; 5] = [
-    Duration::ZERO,
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-    Duration::from_secs(60),
-    Duration::from_secs(300),
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
-    pub problem: Option<SignInProblem>,
-    pub summary: String,
-    pub detail: Option<String>,
-}
-
-impl Failure {
-    fn new(error: &Error) -> Self {
-        let reason = format!("{error:#}");
-        let problem = error
-            .downcast_ref::<SignInFailure>()
-            .map(|failure| failure.0)
-            .or_else(|| music::trouble::offline(&reason).then_some(SignInProblem::Network));
-        let detail = error
-            .chain()
-            .skip(1)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        Self {
-            problem,
-            summary: error.to_string(),
-            detail: (!detail.is_empty()).then(|| detail.join(": ")),
-        }
-    }
-
-    /// Whether the sign-in failed because there was no network, rather than because the account
-    /// was refused. A provider that was only unreachable is still the user's.
-    pub fn offline(&self) -> bool {
-        self.problem == Some(SignInProblem::Network)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionState {
@@ -76,6 +35,16 @@ pub enum SessionState {
     /// account again by itself once the network is back.
     Offline(Failure),
     Failed(Failure),
+}
+
+/// The session a sign-in started from, which a failed or cancelled sign-in goes back to.
+struct Resume {
+    index: usize,
+    /// The signed-in or offline state the session was in.
+    state: SessionState,
+    /// Where the account's server was, so a sign-in that moves it to another server replaces
+    /// the session rather than carrying the old server's queue and caches over.
+    location: Option<String>,
 }
 
 pub enum SessionEvent {
@@ -117,6 +86,12 @@ pub struct ProviderInfo {
     pub stored: bool,
     /// Whether what is stored is an anonymous session rather than an account.
     pub guest: bool,
+    /// The accounts or channels the stored sign-in can act as without signing in again, the
+    /// one in use marked. A switch between them is offered once there are two.
+    pub identities: Vec<music::Identity>,
+    /// The stored sign-in to a server of the user's own, which settings offers to edit. `None`
+    /// for a slot with nothing stored and for a provider whose sign-in cannot be edited.
+    pub connection: Option<Box<music::Connection>>,
     pub active: bool,
     pub pending: bool,
     pub error: Option<Failure>,
@@ -139,7 +114,7 @@ pub struct Session {
     providers: Vec<Arc<dyn MusicProvider>>,
     active: Option<usize>,
     awaiting: Option<usize>,
-    resume: Option<(usize, UserProfile)>,
+    resume: Option<Resume>,
     /// The providers a restore has already given up on, so falling back never comes round to
     /// one of them again. A sign-in that lands empties it.
     passed: Vec<usize>,
@@ -203,7 +178,7 @@ impl Session {
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
-        let remembered = settings.read(cx).provider().to_string();
+        let remembered = settings.read(cx).provider().map(str::to_owned);
         let providers: Vec<Arc<dyn MusicProvider>> = providers
             .into_iter()
             .flat_map(|provider| {
@@ -214,19 +189,21 @@ impl Session {
         let local_folders = settings.read(cx).local_folders().to_vec();
         // a further account signed out since leaves its slug behind, and its provider's first
         // account takes over, handing on from there like any account that cannot be opened
-        let active = providers
-            .iter()
-            .position(|provider| provider.slug() == remembered)
-            .or_else(|| {
-                let kind = music::credentials::kind(&remembered);
-                (kind != remembered)
-                    .then(|| {
-                        providers
-                            .iter()
-                            .position(|provider| provider.slug() == kind)
-                    })
-                    .flatten()
-            });
+        let active = remembered.as_deref().and_then(|remembered| {
+            providers
+                .iter()
+                .position(|provider| provider.slug() == remembered)
+                .or_else(|| {
+                    let kind = music::credentials::kind(remembered);
+                    (kind != remembered)
+                        .then(|| {
+                            providers
+                                .iter()
+                                .position(|provider| provider.slug() == kind)
+                        })
+                        .flatten()
+                })
+        });
         let local_playback = local_provider.playback_factory();
         let mut session = Self {
             state: SessionState::SignedOut,
@@ -249,7 +226,7 @@ impl Session {
             input: None,
             window: None,
             window_task: None,
-            local_only: remembered == local_provider.slug(),
+            local_only: remembered.as_deref() == Some(local_provider.slug()),
             local_provider,
             local_order: local_folders.clone(),
             local_folders,
@@ -316,7 +293,7 @@ impl Session {
         self.active = None;
         self.local_only = true;
         self.settings.update(cx, |settings, cx| {
-            settings.set_provider(self.local_slug(), cx);
+            settings.set_provider(Some(self.local_slug()), cx);
         });
         self.state = SessionState::SignedIn(self.local_profile());
         cx.notify();
@@ -497,6 +474,14 @@ impl Session {
                     protected: provider.protected(),
                     stored: stored[index],
                     guest: provider.stored_guest(),
+                    identities: match stored[index] {
+                        true => provider.identities(),
+                        false => Vec::new(),
+                    },
+                    connection: match stored[index] {
+                        true => provider.connection().map(Box::new),
+                        false => None,
+                    },
                     active: self.active == Some(index),
                     pending: self.awaiting == Some(index),
                     error: match &self.error {
@@ -618,6 +603,44 @@ impl Session {
         self.local_only = false;
         self.active = Some(index);
         self.restore(cx);
+    }
+
+    /// Makes the stored sign-in of `slug` act as its identity `id`, and opens that account.
+    /// One already in use is rebuilt around the new identity. Fails while another sign-in is
+    /// under way or when the choice cannot be kept, and leaves the session as it was.
+    pub fn switch_identity(
+        &mut self,
+        slug: &str,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if self.is_pending() {
+            anyhow::bail!("another sign-in is under way");
+        }
+        let Some(provider) = self
+            .providers
+            .iter()
+            .find(|provider| provider.slug() == slug)
+            .cloned()
+        else {
+            anyhow::bail!("no provider goes by {slug}");
+        };
+        let current = provider
+            .identities()
+            .iter()
+            .any(|identity| identity.active && identity.account.id == id);
+        if !current {
+            provider.choose_identity(id)?;
+        }
+        let in_use = self.provider_slug() == Some(slug) && !self.local_only;
+        let signed_in = matches!(self.state, SessionState::SignedIn(_));
+        match (in_use, current) {
+            (true, true) if signed_in => {}
+            (true, true) => self.reload(cx),
+            (true, false) => self.reload(cx),
+            (false, _) => self.switch(slug, cx),
+        }
+        Ok(())
     }
 
     pub fn provider_name(&self) -> Option<&'static str> {
@@ -885,9 +908,9 @@ impl Session {
         Ok(())
     }
 
-    /// Opens the active provider's stored sign-in. One that cannot be opened hands over to the
-    /// next provider with an account stored and then to a guest session, so the sign-in page
-    /// comes up only when there is nothing at all to carry on with.
+    /// Opens the active provider's stored sign-in. With no provider remembered the sign-in page
+    /// comes up. An account that cannot be opened hands over to the next provider with an
+    /// account stored and then to a guest session.
     pub fn restore(&mut self, cx: &mut Context<Self>) {
         if self.is_pending() {
             return;
@@ -934,10 +957,11 @@ impl Session {
     }
 
     /// Moves past a provider whose stored sign-in did not open, to the next provider with an
-    /// account stored, or failing that to a guest session. The provider keeps its error for the
-    /// settings page, and a toast says it could not sign back in, or that the provider invalidated
-    /// the session when it refused the stored sign-in outright. With nowhere to go the
-    /// session ends the way it always did, on the sign-in page.
+    /// account stored, or failing that to a guest session. A provider with nothing stored only
+    /// hands over to another stored account, since there was no account to lose. The provider
+    /// keeps its error for the settings page, and a toast says it could not sign back in, or that
+    /// the provider invalidated the session when it refused the stored sign-in outright. With
+    /// nowhere to go the session ends on the sign-in page.
     fn fall_back(&mut self, failed: usize, error: Option<&Error>, cx: &mut Context<Self>) {
         let provider = self.providers[failed].clone();
         self.passed.push(failed);
@@ -947,12 +971,14 @@ impl Session {
             .enumerate()
             .find(|(index, provider)| provider.stored() && !self.passed.contains(index))
             .map(|(index, _)| index);
+        let lost_account = error.is_some() || provider.stored();
         let guest = self
             .providers
             .iter()
             .enumerate()
             .find(|(index, provider)| {
-                !self.passed.contains(index)
+                lost_account
+                    && !self.passed.contains(index)
                     && provider
                         .sign_in_options()
                         .iter()
@@ -1046,7 +1072,13 @@ impl Session {
             return;
         };
         self.resume = match &self.state {
-            SessionState::SignedIn(profile) => self.active.map(|active| (active, profile.clone())),
+            SessionState::SignedIn(_) | SessionState::Offline(_) => {
+                self.active.map(|active| Resume {
+                    index: active,
+                    state: self.state.clone(),
+                    location: self.providers[active].location(),
+                })
+            }
             _ => None,
         };
         self.error = None;
@@ -1125,9 +1157,9 @@ impl Session {
         self.window_task = None;
         self.awaiting = None;
         self.error = None;
-        if let Some((index, profile)) = self.resume.take() {
-            self.active = Some(index);
-            self.state = SessionState::SignedIn(profile);
+        if let Some(resume) = self.resume.take() {
+            self.active = Some(resume.index);
+            self.state = resume.state;
             cx.notify();
             return;
         }
@@ -1298,7 +1330,7 @@ impl Session {
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         if self.local_only {
             self.settings
-                .update(cx, |settings, cx| settings.set_provider("", cx));
+                .update(cx, |settings, cx| settings.set_provider(None, cx));
             self.release(cx);
             return;
         }
@@ -1314,9 +1346,14 @@ impl Session {
         let remaining = self.providers.iter().enumerate().find(|(index, provider)| {
             Some(*index) != target && Some(*index) != pending && provider.stored()
         });
-        if let Some((index, _)) = remaining {
-            self.active = Some(index);
-            self.restore(cx);
+        match remaining {
+            Some((index, _)) => {
+                self.active = Some(index);
+                self.restore(cx);
+            }
+            None => self
+                .settings
+                .update(cx, |settings, cx| settings.set_provider(None, cx)),
         }
     }
 
@@ -1388,10 +1425,15 @@ impl Session {
     fn signed_in(&mut self, session: ProviderSession, index: usize, cx: &mut Context<Self>) {
         let local = self.local_only;
         self.local_only = false;
-        let replaced = self
-            .resume
-            .take()
-            .is_some_and(|(held, profile)| held != index || profile.id != session.profile.id);
+        let location = self.providers[index].location();
+        let replaced = self.resume.take().is_some_and(|resume| {
+            resume.index != index
+                || resume.location != location
+                || match resume.state {
+                    SessionState::SignedIn(profile) => profile.id != session.profile.id,
+                    _ => false,
+                }
+        });
         if local || replaced {
             self.drop_previous_session(cx);
         }
@@ -1403,9 +1445,9 @@ impl Session {
         let slug = self.providers[index].slug();
         self.keep_spares();
         self.settings.update(cx, |settings, cx| {
-            settings.set_provider(slug, cx);
+            settings.set_provider(Some(slug), cx);
         });
-        self.catalog = Some(self.streaming_catalog(session.api.clone()));
+        self.catalog = Some(self.streaming_catalog(session.api.clone(), &session.features));
         self.client = Some(session.api);
         self.playback = Some(session.playback);
         self.shape = session.shape;
@@ -1509,8 +1551,8 @@ impl Session {
     }
 
     /// The catalog of the active streaming provider, which keeps every playlist it reads whole.
-    fn streaming_catalog(&self, api: Arc<dyn MusicApi>) -> Arc<CatalogSource> {
-        let catalog = CatalogSource::new(api);
+    fn streaming_catalog(&self, api: Arc<dyn MusicApi>, features: &Features) -> Arc<CatalogSource> {
+        let catalog = CatalogSource::new(api, features);
         Arc::new(match self.provider_slug() {
             Some(slug) => catalog.keeping_playlists(slug),
             None => catalog,
@@ -1519,7 +1561,7 @@ impl Session {
 
     fn reconnected(&mut self, session: ProviderSession, cx: &mut Context<Self>) {
         self.attempt = 0;
-        self.catalog = Some(self.streaming_catalog(session.api.clone()));
+        self.catalog = Some(self.streaming_catalog(session.api.clone(), &session.features));
         self.client = Some(session.api);
         self.playback = Some(session.playback);
         self.shape = session.shape;
@@ -1545,17 +1587,20 @@ impl Session {
 
     fn failed(&mut self, error: &Error, cx: &mut Context<Self>) {
         let failure = Failure::new(error);
-        Network::failed(&format!("{error:#}"), cx);
         if let Some(failed) = self.awaiting.or(self.active) {
             self.error = Some((failed, failure.clone()));
         }
         // Only a restore may end up offline. A sign-in the user is watching says what went
-        // wrong on the page they started it from.
+        // wrong on the page they started it from, since a mistyped address reads the same as a
+        // lost connection and must not stop the account still in use.
         let restoring = self.awaiting.is_none();
+        if restoring {
+            Network::failed(&format!("{error:#}"), cx);
+        }
         self.awaiting = None;
-        if let Some((index, profile)) = self.resume.take() {
-            self.active = Some(index);
-            self.state = SessionState::SignedIn(profile);
+        if let Some(resume) = self.resume.take() {
+            self.active = Some(resume.index);
+            self.state = resume.state;
             cx.notify();
             return;
         }
@@ -1815,7 +1860,10 @@ impl Session {
     }
 
     fn local_signed_in(&mut self, session: ProviderSession, cx: &mut Context<Self>) {
-        self.local_catalog = Some(Arc::new(CatalogSource::new(session.api.clone())));
+        self.local_catalog = Some(Arc::new(CatalogSource::new(
+            session.api.clone(),
+            &session.features,
+        )));
         self.local_client = Some(session.api);
         if self.local_playback.is_none() {
             self.local_playback = Some(session.playback);
@@ -1823,15 +1871,6 @@ impl Session {
         self.local_features = session.features;
         cx.notify();
         cx.emit(SessionEvent::LocalChanged);
-    }
-}
-
-/// The failure a session kept offline on purpose reports, which reads as a lost network.
-fn offline_mode() -> Failure {
-    Failure {
-        problem: Some(SignInProblem::Network),
-        summary: "offline mode is on".to_owned(),
-        detail: None,
     }
 }
 

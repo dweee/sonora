@@ -17,19 +17,25 @@ pub(crate) use self::themes::{is_own_link, read_link as read_theme_link};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use archive::equalizer::{
+    DeviceRule, PROFILES_DIRECTORY, Profile, ProfileFiles, load_profiles, settle_rules,
+};
+use archive::files::replace;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use gpui::WindowDecorations;
 use gpui::{
     App, Bounds, Context, DisplayId, EventEmitter, Pixels, Size, Subscription, Task, Window,
     WindowBounds, point, px, size,
 };
-use lyrics::LOCAL;
+use logic::lyrics::sources::{
+    LYRICS_SOURCES, RomanizationScripts, lyrics_priority, place_lyrics_provider,
+};
+use logic::queue::gap_target;
 use music::{Codec, Quality, Transcode, WritingSystem};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rusqlite::{OptionalExtension, params};
@@ -39,13 +45,11 @@ use ui::{
     Layout, Look, Mode, Pace, Pin, Rounding, RowSize, Sorting, Stillness, ThemeKind, ThemeOverrides,
 };
 
-use self::equalizer::{Profile, ProfileFiles};
-use crate::equalizer::DeviceRule;
 use crate::panels::{Item, Panels, StoredPanels};
 use crate::pins::PinSort;
-use crate::queue::{Resume, gap_target};
+use crate::queue::Resume;
 use crate::updates::{Channel, updates_itself};
-use crate::{Hit, Outcome, Repeat, Sonora, Toasts};
+use crate::{Hit, Outcome, Repeat, Shuffle, Sonora, Toasts};
 
 /// How Sonora is named on the device list of the provider's apps. `Both` is the app's name with
 /// the computer's in brackets, so two machines on one account tell apart.
@@ -243,60 +247,6 @@ pub enum SideTab {
     Comments,
 }
 
-/// The writing systems lyrics romanization applies to. Only CJK are enabled by default.
-/// A partial table in `settings.toml` keeps the defaults for the scripts it leaves out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RomanizationScripts {
-    japanese: bool,
-    chinese: bool,
-    korean: bool,
-    cyrillic: bool,
-    greek: bool,
-    arabic: bool,
-    other: bool,
-}
-
-impl RomanizationScripts {
-    pub fn contains(self, writing_system: WritingSystem) -> bool {
-        match writing_system {
-            WritingSystem::Japanese => self.japanese,
-            WritingSystem::Chinese => self.chinese,
-            WritingSystem::Korean => self.korean,
-            WritingSystem::Cyrillic => self.cyrillic,
-            WritingSystem::Greek => self.greek,
-            WritingSystem::Arabic => self.arabic,
-            WritingSystem::Other => self.other,
-        }
-    }
-
-    fn set(&mut self, writing_system: WritingSystem, enabled: bool) {
-        match writing_system {
-            WritingSystem::Japanese => self.japanese = enabled,
-            WritingSystem::Chinese => self.chinese = enabled,
-            WritingSystem::Korean => self.korean = enabled,
-            WritingSystem::Cyrillic => self.cyrillic = enabled,
-            WritingSystem::Greek => self.greek = enabled,
-            WritingSystem::Arabic => self.arabic = enabled,
-            WritingSystem::Other => self.other = enabled,
-        }
-    }
-}
-
-impl Default for RomanizationScripts {
-    fn default() -> Self {
-        Self {
-            japanese: true,
-            chinese: true,
-            korean: true,
-            cyrillic: false,
-            greek: false,
-            arabic: false,
-            other: false,
-        }
-    }
-}
-
 /// The views of the fullscreen player the visualizer is drawn in. Only the cover has it by
 /// default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,21 +367,6 @@ const DEFAULT_LYRICS_SCALE: f32 = 1.;
 const DEFAULT_STARTUP: &str = "home";
 /// "Whatever the platform uses".
 pub const SYSTEM_FONT: &str = "auto";
-/// Every lyrics source Sonora knows by the name its provider reports, in the order a fresh
-/// install prefers them.
-pub const LYRICS_SOURCES: [&str; 11] = [
-    LOCAL,
-    "Subsonic",
-    "Jellyfin",
-    "Plex",
-    lyrics::UNISON,
-    "Apple Music",
-    "Spotify",
-    "YouTube Music",
-    "LrcLib",
-    "Kugou",
-    "NetEase",
-];
 
 /// A pin together with the provider it belongs to. The pin is flattened so the stored JSON
 /// reads as a pin with one extra `slug` key.
@@ -532,6 +467,9 @@ struct Appearance {
     /// How wide pages stretch on a wide window, by its id. See `PageWidth`.
     page_width: String,
     font_size: f32,
+    /// How many times larger than the display's own scale the whole interface draws, icons
+    /// and spacing included.
+    interface_scale: f32,
     /// Whether the app paints its frosted treatments. The key kept its old name, which stood
     /// for a blurred desktop behind the window, so a stored preference carries over.
     blur: bool,
@@ -548,6 +486,11 @@ struct Appearance {
 struct WindowStyle {
     transparent: bool,
     transparency: f32,
+    /// The image laid behind the whole window, by its path. None leaves the window plain.
+    background_image: Option<PathBuf>,
+    /// How see-through the window is over `background_image`. It is kept apart from
+    /// `transparency`, so taking the image away leaves the window as it was before.
+    background_image_transparency: f32,
     /// Whether a see-through window asks the platform to blur the desktop behind it.
     blur: bool,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -653,21 +596,24 @@ struct Output {
 #[serde(default)]
 struct Equalizer {
     enabled: bool,
+    /// Whether the output is limited under full scale while the equalizer is on, so a boost can
+    /// play without a preamp turning everything down.
+    limiter: bool,
     /// The name of the profile that plays, empty for the unnamed one presets load into. An older
     /// Sonora stored a position here, which reads as empty.
     #[serde(deserialize_with = "read_profile_name")]
     profile: String,
     /// The bass and treble shelves laid over whichever sound plays, in decibels, read leniently
     /// like the profiles.
-    #[serde(deserialize_with = "equalizer::read_tone")]
+    #[serde(deserialize_with = "archive::equalizer::read_tone")]
     bass: f64,
-    #[serde(deserialize_with = "equalizer::read_tone")]
+    #[serde(deserialize_with = "archive::equalizer::read_tone")]
     treble: f64,
     /// Which sound plays once the sound moves to a device, one rule per device, read leniently
     /// like the profiles.
     #[serde(
-        deserialize_with = "equalizer::read_rules",
-        serialize_with = "equalizer::write_rules"
+        deserialize_with = "archive::equalizer::read_rules",
+        serialize_with = "archive::equalizer::write_rules"
     )]
     rules: Vec<DeviceRule>,
 }
@@ -985,6 +931,7 @@ impl Default for Appearance {
             row_size: RowSize::default().id().to_owned(),
             page_width: PageWidth::default().id().to_owned(),
             font_size: DEFAULT_FONT_SIZE,
+            interface_scale: 1.,
             blur: true,
             fullscreen_controls_autohide: FullscreenControlsAutohide::Automatic.id().to_owned(),
             backdrops: true,
@@ -997,6 +944,8 @@ impl Default for WindowStyle {
         Self {
             transparent: false,
             transparency: ui::BACKDROP_TRANSPARENCY,
+            background_image: None,
+            background_image_transparency: ui::WALLPAPER_TRANSPARENCY,
             blur: true,
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             server_side_decorations: true,
@@ -1078,7 +1027,7 @@ impl Default for Lyrics {
     fn default() -> Self {
         Self {
             enabled: true,
-            // Kugou and NetEase, the last two, start switched off.
+            // Kugou, NetEase and Genius, the last three, start switched off.
             sources: {
                 // sorted, as switching a source keeps them
                 let mut sources: Vec<String> = LYRICS_SOURCES[..9]
@@ -1156,7 +1105,7 @@ impl Values {
     /// The values as they are used, with whatever a hand edit or an older Sonora left settled
     /// against the stored equalizer `profiles`.
     fn settled(mut self, profiles: &[Profile]) -> Self {
-        self.settle_equalizer(profiles);
+        settle_rules(&mut self.equalizer.rules, profiles);
         self
     }
 }
@@ -1182,10 +1131,17 @@ struct StateValues {
     sidebar_right_open: bool,
     sidebar_right_tab: SideTab,
     fullscreen_tab: Option<SideTab>,
+    /// How the queue shuffles, kept as two switches since an older build reads the first one as
+    /// a plain on or off.
     shuffle: bool,
+    smart_shuffle: bool,
     repeat: Repeat,
     radio: bool,
-    provider: String,
+    /// The provider the last session signed in to, or `None` while nothing was ever chosen or
+    /// every account was signed out. It is left out of the saved value when `None`, so an older
+    /// build reads its own default instead of failing on a null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
     tables: HashMap<String, Layout>,
     sorting: HashMap<String, Option<Sorting>>,
     filters: HashMap<String, HashMap<String, FilterValue>>,
@@ -1197,6 +1153,7 @@ struct StateValues {
     sidebar_pin_reversed: bool,
     resume: Option<Resume>,
     window: Option<Frame>,
+    mini_player: Option<Frame>,
     system_theme: String,
     /// The variant last chosen in each theme family, by family id.
     theme_variants: HashMap<String, String>,
@@ -1226,9 +1183,10 @@ impl Default for StateValues {
             sidebar_right_tab: SideTab::Queue,
             fullscreen_tab: Some(SideTab::Lyrics),
             shuffle: false,
+            smart_shuffle: false,
             repeat: Repeat::Off,
             radio: true,
-            provider: "spotify".to_owned(),
+            provider: None,
             tables: HashMap::new(),
             sorting: HashMap::new(),
             filters: HashMap::new(),
@@ -1240,6 +1198,7 @@ impl Default for StateValues {
             sidebar_pin_reversed: false,
             resume: None,
             window: None,
+            mini_player: None,
             system_theme: ThemeKind::Dark.id().to_owned(),
             theme_variants: HashMap::new(),
             picks: Vec::new(),
@@ -1403,6 +1362,7 @@ pub struct AppSettings {
     /// Set from a runtime state change until the debounce stages it for writing.
     state_changed: bool,
     watch: Option<Subscription>,
+    mini_watch: Option<Subscription>,
     writable: bool,
     /// What `settings.toml` held when it was last read or written, so the watcher can tell our
     /// own writes from another program's and a save can edit the text in place.
@@ -1453,7 +1413,7 @@ impl AppSettings {
             }
         };
         let profiles_path = profiles_path(&path);
-        let (named, profile_files) = equalizer::load_profiles(&profiles_path);
+        let (named, profile_files) = load_profiles(&profiles_path);
         let read = bytes.map(|bytes| {
             let text = String::from_utf8_lossy(&bytes);
             warn_unknown(&path, &text);
@@ -1494,7 +1454,7 @@ impl AppSettings {
                         .parent()
                         .map_or(Ok(()), fs::create_dir_all)
                         .context("cannot create the settings folder")
-                        .and_then(|()| write_settings(&path, file::HEADER.as_bytes()));
+                        .and_then(|()| replace(&path, file::HEADER.as_bytes()));
                     let disk = match created {
                         Ok(()) => Some(file::HEADER.as_bytes().to_vec()),
                         Err(error) => {
@@ -1532,6 +1492,7 @@ impl AppSettings {
             save_position: None,
             state_changed: false,
             watch: None,
+            mini_watch: None,
             writable,
             disk,
             broken,
@@ -1933,8 +1894,11 @@ impl AppSettings {
             .filter(|tab| *tab != SideTab::Lyrics || self.lyrics_enabled())
     }
 
-    pub fn shuffle(&self) -> bool {
-        self.state.shuffle
+    pub fn shuffle(&self) -> Shuffle {
+        match self.state.shuffle && self.state.smart_shuffle {
+            true => Shuffle::Smart,
+            false => self.state.shuffle.into(),
+        }
     }
 
     pub fn repeat(&self) -> Repeat {
@@ -1953,12 +1917,16 @@ impl AppSettings {
         &self.values.general.font
     }
 
-    pub fn provider(&self) -> &str {
+    /// The provider to open at launch: the one picked for startup, or else the last one signed
+    /// in to. `None` means there is nothing to open and the sign-in page comes up. Older builds
+    /// wrote an empty slug for that, which reads as `None` too.
+    pub fn provider(&self) -> Option<&str> {
         self.values
             .general
             .provider
             .as_deref()
-            .unwrap_or(&self.state.provider)
+            .or(self.state.provider.as_deref())
+            .filter(|slug| !slug.is_empty())
     }
 
     /// The provider explicitly selected for startup, or `None` to restore the last-used provider.
@@ -2221,15 +2189,37 @@ impl AppSettings {
             .clamp(ui::MIN_FONT, ui::MAX_FONT)
     }
 
-    pub fn transparent(&self) -> bool {
-        self.values.window.transparent
+    /// How many times larger than the display's own scale the window draws everything.
+    pub fn interface_scale(&self) -> f32 {
+        self.values
+            .appearance
+            .interface_scale
+            .clamp(ui::MIN_SCALE, ui::MAX_SCALE)
     }
 
+    /// Whether the window's fills are thinned to show what is behind them: the background
+    /// image when there is one, the desktop otherwise.
+    pub fn transparent(&self) -> bool {
+        match self.background_image() {
+            Some(_) => self.transparency() > 0.,
+            None => self.values.window.transparent,
+        }
+    }
+
+    /// How see-through the window is over the background image when there is one, and over
+    /// the desktop otherwise.
     pub fn transparency(&self) -> f32 {
-        self.values
-            .window
-            .transparency
-            .clamp(0., ui::MAX_TRANSPARENCY)
+        let window = &self.values.window;
+        match window.background_image {
+            Some(_) => window.background_image_transparency,
+            None => window.transparency,
+        }
+        .clamp(0., ui::MAX_TRANSPARENCY)
+    }
+
+    /// The image laid behind the whole window, when the listener chose one.
+    pub fn background_image(&self) -> Option<&Path> {
+        self.values.window.background_image.as_deref()
     }
 
     /// The colours and sizes the selected theme file sets, none for a built-in theme.
@@ -2856,8 +2846,9 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
-    pub fn set_shuffle(&mut self, shuffle: bool, cx: &mut Context<Self>) {
-        self.state.shuffle = shuffle;
+    pub fn set_shuffle(&mut self, shuffle: Shuffle, cx: &mut Context<Self>) {
+        self.state.shuffle = shuffle.shuffles();
+        self.state.smart_shuffle = shuffle == Shuffle::Smart;
         self.schedule_state_save(cx);
     }
 
@@ -3024,8 +3015,10 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
-    pub fn set_provider(&mut self, provider: impl Into<String>, cx: &mut Context<Self>) {
-        let provider = provider.into();
+    /// Remembers the provider a session signed in to, or forgets it with `None` once nothing is
+    /// left to open.
+    pub fn set_provider(&mut self, provider: Option<&str>, cx: &mut Context<Self>) {
+        let provider = provider.map(str::to_owned);
         if self.state.provider == provider {
             return;
         }
@@ -3248,13 +3241,43 @@ impl AppSettings {
         self.set_font_size(DEFAULT_FONT_SIZE, cx);
     }
 
-    pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
-        self.values.window.transparent = transparent;
+    /// Keeps `scale` to two decimals, so the file holds `1.1` rather than a float's tail.
+    pub fn set_interface_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let scale = (scale.clamp(ui::MIN_SCALE, ui::MAX_SCALE) * 100.).round() / 100.;
+        self.values.appearance.interface_scale = scale;
         self.schedule_save(cx);
     }
 
+    /// Makes the window see-through to the desktop or opaque. A window with a background
+    /// image shows that instead, at its own transparency, so this waits until the image goes.
+    pub fn set_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
+        if self.background_image().is_none() {
+            self.values.window.transparent = transparent;
+        }
+        self.schedule_save(cx);
+    }
+
+    /// Sets how see-through the window is over what `transparency` reads: the background
+    /// image when there is one, the desktop otherwise.
     pub fn set_transparency(&mut self, transparency: f32, cx: &mut Context<Self>) {
-        self.values.window.transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let transparency = transparency.clamp(0., ui::MAX_TRANSPARENCY);
+        let window = &mut self.values.window;
+        match window.background_image {
+            Some(_) => window.background_image_transparency = transparency,
+            None => window.transparency = transparency,
+        }
+        self.schedule_save(cx);
+    }
+
+    /// Lays `image` behind the whole window, or takes the image away with none. A window that
+    /// had no image starts at `ui::WALLPAPER_TRANSPARENCY`, wherever the slider was left the last
+    /// time one was shown. Swapping one image for another keeps the slider where it is.
+    pub fn set_background_image(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        let window = &mut self.values.window;
+        if image.is_some() && window.background_image.is_none() {
+            window.background_image_transparency = ui::WALLPAPER_TRANSPARENCY;
+        }
+        window.background_image = image;
         self.schedule_save(cx);
     }
 
@@ -3274,6 +3297,23 @@ impl AppSettings {
         self.state.window = Some(frame);
         // Nothing draws the stored frame, so a move or resize wakes no observer.
         self.save_state_quietly(cx);
+    }
+
+    /// Saves the mini player's frame separately from the main window.
+    pub fn watch_mini_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_mini_frame(window, cx);
+        self.mini_watch = Some(cx.observe_window_bounds(window, |this, window, cx| {
+            this.keep_mini_frame(window, cx);
+        }));
+    }
+
+    fn keep_mini_frame(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let frame = Frame::of(window);
+        if !frame.sane() || self.state.mini_player == Some(frame) {
+            return;
+        }
+        self.state.mini_player = Some(frame);
+        self.schedule_state_save(cx);
     }
 
     /// Wakes observers and debounces a `settings.toml` write.
@@ -3681,6 +3721,37 @@ pub fn remember_window(window: &mut Window, cx: &mut App) {
     settings.update(cx, |settings, cx| settings.watch_window(window, cx));
 }
 
+/// Restores the mini player on a connected display, keeping its frame inside the usable area.
+pub fn mini_player_placement(least: Size<Pixels>, cx: &App) -> Option<(WindowBounds, DisplayId)> {
+    let frame = Sonora::global(cx).settings.read(cx).state.mini_player?;
+    if !frame.sane() {
+        return None;
+    }
+    let mut bounds = frame.placement(least).get_bounds();
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|display| display.bounds().contains(&bounds.center()))?;
+    let area = display.visible_bounds();
+    bounds.size.width = bounds.size.width.min(area.size.width);
+    bounds.size.height = bounds.size.height.min(area.size.height);
+    bounds.origin.x = bounds.origin.x.clamp(
+        area.origin.x,
+        (area.right() - bounds.size.width).max(area.origin.x),
+    );
+    bounds.origin.y = bounds.origin.y.clamp(
+        area.origin.y,
+        (area.bottom() - bounds.size.height).max(area.origin.y),
+    );
+    Some((WindowBounds::Windowed(bounds), display.id()))
+}
+
+/// Starts saving the mini player's position and size for the next launch.
+pub fn remember_mini_player(window: &mut Window, cx: &mut App) {
+    let settings = Sonora::global(cx).settings.clone();
+    settings.update(cx, |settings, cx| settings.watch_mini_player(window, cx));
+}
+
 /// Whether reloading `current` from disk would replace `ours`. A file that does not read is left
 /// to the broken-file toast, since the reload keeps our values.
 fn overrides(current: &[u8], ours: &Values) -> bool {
@@ -3807,61 +3878,10 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
     if let Some(previous) =
         previous.filter(|previous| file::read(&String::from_utf8_lossy(previous)).is_ok())
     {
-        write_settings(&path.with_file_name("settings.backup.toml"), previous)
+        replace(&path.with_file_name("settings.backup.toml"), previous)
             .context("cannot back up settings")?;
     }
-    write_settings(path, bytes)
-}
-
-/// Replaces settings with a synced file beside the destination, so an interrupted save leaves
-/// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Sonora kept scrobbling keys in it.
-fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::canonicalize(path).context("cannot resolve settings symlink")?
-        }
-        Ok(_) => path.to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(error) => return Err(error).context("cannot inspect settings file"),
-    };
-    let parent = path.parent().context("cannot find settings directory")?;
-    match fs::metadata(&path) {
-        Ok(metadata) => anyhow::ensure!(
-            !metadata.permissions().readonly(),
-            "cannot write read-only settings file"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("cannot read settings permissions"),
-    }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".settings-")
-        .tempfile_in(parent)
-        .context("cannot create temporary settings file")?;
-    temporary
-        .write_all(bytes)
-        .context("cannot write temporary settings file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .context("cannot restrict settings permissions")?;
-    }
-    temporary
-        .as_file()
-        .sync_all()
-        .context("cannot sync temporary settings file")?;
-    temporary
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("cannot replace settings file")?;
-    #[cfg(unix)]
-    if let Err(error) = fs::File::open(parent).and_then(|folder| folder.sync_all()) {
-        log::debug!("settings: cannot sync {}: {error}", parent.display());
-    }
-    Ok(())
+    replace(path, bytes)
 }
 
 /// Writes the staged runtime state and position in one transaction. The runtime state carries
@@ -3916,7 +3936,7 @@ fn warn_unknown(path: &Path, text: &str) {
 
 /// The folder of named equalizer profiles beside the settings file.
 fn profiles_path(settings: &Path) -> PathBuf {
-    settings.with_file_name(equalizer::PROFILES_DIRECTORY)
+    settings.with_file_name(PROFILES_DIRECTORY)
 }
 
 /// The name of the equalizer profile that plays, or empty for anything that is not a name, such
@@ -4052,66 +4072,10 @@ fn read_keybinds<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// The saved source order with every source it does not know put in, each right after the nearest
-/// source before it in the default order, or last when the list has none of those. A source added
-/// since a list was saved then ranks where a fresh install has it.
-fn lyrics_priority(saved: &[String]) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
-    for name in saved.iter().map(String::as_str) {
-        if LYRICS_SOURCES.contains(&name) && !order.iter().any(|held| held == name) {
-            order.push(name.to_owned());
-        }
-    }
-    for (index, name) in LYRICS_SOURCES.iter().enumerate() {
-        if order.iter().any(|held| held == name) {
-            continue;
-        }
-        let after = LYRICS_SOURCES[..index]
-            .iter()
-            .rev()
-            .find_map(|before| order.iter().position(|held| held == before));
-        order.insert(after.map_or(order.len(), |at| at + 1), (*name).to_owned());
-    }
-    order
-}
-
-/// The positions in `order` that hold an enabled source.
-fn enabled_slots(order: &[String], enabled: &[String]) -> Vec<usize> {
-    (0..order.len())
-        .filter(|index| enabled.contains(&order[*index]))
-        .collect()
-}
-
-/// Moves `provider` into a gap between the enabled sources and writes them back into the slots
-/// they held, so disabled sources stay where they were. Returns whether anything moved.
-fn place_lyrics_provider(
-    order: &mut [String],
-    enabled: &[String],
-    provider: &str,
-    gap: usize,
-) -> bool {
-    let slots = enabled_slots(order, enabled);
-    let mut visible: Vec<String> = slots.iter().map(|index| order[*index].clone()).collect();
-    let Some(from) = visible.iter().position(|name| name == provider) else {
-        return false;
-    };
-    let to = match gap > from {
-        true => gap - 1,
-        false => gap,
-    };
-    if to == from || to >= visible.len() {
-        return false;
-    }
-    let moved = visible.remove(from);
-    visible.insert(to, moved);
-    for (index, name) in slots.into_iter().zip(visible) {
-        order[index] = name;
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
+    use lyrics::LOCAL;
+
     use super::*;
     use crate::queue::Stub;
     use ui::PinKind;
@@ -4188,7 +4152,8 @@ mod tests {
                 "YouTube Music",
                 "LrcLib",
                 "Kugou",
-                "NetEase"
+                "NetEase",
+                "Genius"
             ]
             .map(str::to_owned)
         );
@@ -4202,61 +4167,6 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&values).unwrap()).unwrap();
         assert_eq!(loaded.lyrics.priority, values.lyrics.priority);
         assert_eq!(loaded.lyrics.sources, values.lyrics.sources);
-    }
-
-    #[test]
-    fn lyrics_priority_ignores_unknown_and_duplicate_sources_and_appends_missing_ones() {
-        let order = lyrics_priority(&["LrcLib".into(), "unknown".into(), "LrcLib".into()]);
-        assert_eq!(order[0], "LrcLib");
-        assert_eq!(order.len(), LYRICS_SOURCES.len());
-        assert!(!order.iter().any(|name| name == "unknown"));
-        assert_eq!(order.iter().filter(|name| *name == "LrcLib").count(), 1);
-    }
-
-    #[test]
-    fn dropping_lyrics_sources_lands_in_the_gap_and_preserves_disabled_slots() {
-        let mut order = vec![
-            "Spotify".into(),
-            "YouTube Music".into(),
-            "LrcLib".into(),
-            "Apple Music".into(),
-        ];
-        let enabled = vec!["Spotify".into(), "LrcLib".into(), "Apple Music".into()];
-        assert!(place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "Apple Music",
-            0
-        ));
-        assert_eq!(
-            order,
-            vec!["Apple Music", "YouTube Music", "Spotify", "LrcLib"]
-        );
-        assert!(place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "Apple Music",
-            3
-        ));
-        assert_eq!(
-            order,
-            vec!["Spotify", "YouTube Music", "LrcLib", "Apple Music"]
-        );
-        assert!(place_lyrics_provider(&mut order, &enabled, "Spotify", 2));
-        assert_eq!(
-            order,
-            vec!["LrcLib", "YouTube Music", "Spotify", "Apple Music"]
-        );
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 1));
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 2));
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 9));
-        assert!(!place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "YouTube Music",
-            0
-        ));
-        assert!(!place_lyrics_provider(&mut order, &[], "Spotify", 0));
     }
 
     fn resume(provider: &str, playing: &str, position: f32) -> Resume {
@@ -4369,7 +4279,7 @@ mod tests {
         let store = StateStore::new(Database::at(path));
         let state = StateValues {
             volume: 0.2,
-            provider: "youtube".to_owned(),
+            provider: Some("youtube".to_owned()),
             sidebar_right_open: true,
             pinned: vec![held("spotify", "album")],
             ..StateValues::default()
@@ -4379,9 +4289,23 @@ mod tests {
         let loaded = store.load().expect("state loads").expect("state exists");
 
         assert_eq!(loaded.volume, 0.2);
-        assert_eq!(loaded.provider, "youtube");
+        assert_eq!(loaded.provider.as_deref(), Some("youtube"));
         assert!(loaded.sidebar_right_open);
         assert_eq!(loaded.pinned.len(), 1);
+    }
+
+    /// A first launch remembers no provider, and saving that writes no `provider` key, so an
+    /// older build that expects a string falls back to its own default instead of a decode error.
+    #[test]
+    fn runtime_state_without_a_provider_leaves_the_key_out() {
+        let fresh = StateValues::default();
+        assert_eq!(fresh.provider, None);
+
+        let encoded = serde_json::to_value(&fresh).unwrap();
+        assert!(encoded.get("provider").is_none());
+
+        let decoded: StateValues = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded.provider, None);
     }
 
     fn ids(pinned: &[Held]) -> Vec<&str> {

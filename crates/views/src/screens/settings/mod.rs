@@ -96,8 +96,13 @@ enum Slot {
     CommunityThemes,
     Icons,
     Corners,
+    /// How large the whole interface draws, as a stepper of percents.
+    Scale,
     /// The typeface and the text size, chosen in one row.
     Font,
+    /// The image laid behind the whole window: its file's name, and the buttons that pick
+    /// another and take it away.
+    BackgroundImage,
     Opacity,
     /// The blur of the window over the desktop and of the menus over the app, as chips.
     Blur,
@@ -310,6 +315,9 @@ pub struct SettingsView {
     /// The fields of a sign-in to a server of the user's own or a service's account.
     credentials: Credentials,
     credentials_for: Option<Asking>,
+    /// Whether the credentials dialog edits the stored sign-in of `credentials_for` rather than
+    /// making a new one.
+    editing_credentials: bool,
     secret: Entity<Input>,
     manual_secret: Option<(&'static str, &'static str)>,
     scrobbling: Entity<Scrobbling>,
@@ -321,8 +329,8 @@ pub struct SettingsView {
     sessions_server: Entity<Input>,
     /// The address of the listener's own cover server for the Discord status.
     cover_server: Entity<Input>,
-    /// The service whose link dialog is open, by slug.
-    scrobble_prompt: Option<&'static str>,
+    /// The service whose link dialog is open, by slug, and what the dialog asks for.
+    scrobble_prompt: Option<(&'static str, scrobble::Link)>,
     /// The provider whose sign-in choice is up, by slug and name.
     sign_in_for: Option<(&'static str, &'static str)>,
     /// Holds the key focus while a dialog is up, so escape reaches the page and closes it,
@@ -360,6 +368,8 @@ pub struct SettingsView {
     installed: Option<Vec<SharedString>>,
     loading_fonts: bool,
     font_task: Option<Task<()>>,
+    /// The file dialog a background image is being picked in.
+    background_task: Option<Task<()>>,
     /// What the pages' previews keep between frames.
     previews: preview::Previews,
     /// Each page's groups as a view of its own, made the first time the page shows, so a preview
@@ -552,6 +562,7 @@ impl SettingsView {
             deleting_theme: None,
             credentials: Credentials::new(cx),
             credentials_for: None,
+            editing_credentials: false,
             secret: cx.new(|cx| Input::new("login-cookie-hint", cx)),
             manual_secret: None,
             sign_in_for: None,
@@ -578,6 +589,7 @@ impl SettingsView {
             installed: None,
             loading_fonts: false,
             font_task: None,
+            background_task: None,
             previews,
             parts: Vec::new(),
             recording: None,
@@ -1114,6 +1126,10 @@ impl SettingsView {
                 t!("settings-visualizer-absolute-detail"),
             ),
             Slot::Icons => (t!("settings-icons"), t!("settings-icons-detail")),
+            Slot::BackgroundImage => (
+                t!("settings-background-image"),
+                t!("settings-background-image-detail"),
+            ),
             Slot::Opacity => (t!("settings-opacity"), t!("settings-opacity-detail")),
             Slot::Blur => (
                 t!("settings-blur-title"),
@@ -1164,6 +1180,7 @@ impl SettingsView {
                 )
                 .into(),
             ),
+            Slot::Scale => (t!("settings-scale"), t!("settings-scale-detail")),
             Slot::Motion => (t!("settings-motion"), t!("settings-motion-detail")),
             Slot::Pace => (t!("settings-pace"), t!("settings-pace-detail")),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1398,6 +1415,7 @@ impl SettingsView {
             Slot::PlayerBarTimeLeft => self.player_bar_time_left_row(cx),
             Slot::VisualizerScreens => self.visualizer_screens_row(cx),
             Slot::VisualizerAbsolute => self.visualizer_absolute_row(cx),
+            Slot::BackgroundImage => self.background_image_row(cx),
             Slot::Opacity => self.opacity_row(cx),
             Slot::Blur => self.blur_row(cx),
             Slot::FullscreenControlsAutohide => self.fullscreen_controls_autohide_row(cx),
@@ -1406,6 +1424,7 @@ impl SettingsView {
             Slot::FullscreenLyricsSize => self.fullscreen_lyrics_size_row(cx),
             Slot::BlurLyrics => self.blur_lyrics_row(cx),
             Slot::ScrollPlainLyrics => self.scroll_plain_lyrics_row(cx),
+            Slot::Scale => self.scale_row(cx),
             Slot::Font => self.font_row(cx),
             Slot::Motion => self.motion_row(cx),
             Slot::Pace => self.pace_row(cx),
@@ -2053,8 +2072,8 @@ impl Render for SettingsView {
             .when(self.credentials_for.is_some(), |this| {
                 this.child(self.credentials_prompt(cx).into_any_element())
             })
-            .when_some(self.scrobble_prompt, |this, service| {
-                this.child(self.scrobble_modal(service, cx).into_any_element())
+            .when_some(self.scrobble_prompt, |this, (service, link)| {
+                this.child(self.scrobble_modal(service, link, cx).into_any_element())
             })
             .when_some(sign_in_for, |this, (slug, provider)| {
                 this.child(self.sign_in_prompt(slug, provider, cx).into_any_element())

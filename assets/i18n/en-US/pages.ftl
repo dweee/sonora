@@ -58,6 +58,10 @@ login-quick-connect = Sign in with Quick Connect
 login-username-hint = Username
 login-password-hint = Password
 login-server-submit = Sign in
+login-server-edit-title = Edit server
+login-password-keep = Leave empty to keep the current password.
+login-connection-name = Name
+login-connection-name-hint = Home server
 login-account-title = Choose an account
 login-account-detail = This session is signed in to more than one Google account. Pick the one Sonora should use.
 login-profile-title = Choose a profile
@@ -196,18 +200,29 @@ search-saved =
 
 # song page
 song-eyebrow = Song
+song-view-album = View album
+song-on-album = On { $album }
+song-similar = More like this
+song-waveform = Waveform
+song-yours = Yours
+song-yours-plays = { $count ->
+    [one] Played once
+   *[other] Played { $count } times
+}
+song-yours-liked = Liked on { $date }
+song-yours-playlists = { $count ->
+    [one] In your playlist
+   *[other] In your playlists
+}
 song-show-in-folder = Show in folder
-song-about = About this song
-song-album = Album
 song-album-artist = Album artist
-song-released = Released
-song-streams = Streams
+song-streams-count = { $count ->
+    [one] { $shown } stream
+   *[other] { $shown } streams
+}
 song-description = Description
 song-position = Position
 song-label = Label
-song-popularity = Popularity
-song-disc-track = Disc { $disc }, track { $track }
-song-track = Track { $track }
 song-credits = Credits
 song-performed-by = Performed by
 song-credits-performance = Performers
@@ -241,16 +256,10 @@ song-role-soloist = Soloist
 song-role-choir = Choir
 song-role-chorus-master = Chorus master
 song-role-concertmaster = Concertmaster
-song-details = Genres & details
-song-genres = Genres
 song-tempo = Tempo
-song-moods = Moods
-song-tags = Tags
 song-language = Language
-song-content = Content
 song-explicit = Explicit
 song-local = Local file
-song-clean = Clean
 artist-about = About the artist
 artist-about-fallback = Explore the artist's popular songs and releases.
 artist-about-open = Go to artist

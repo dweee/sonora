@@ -13,15 +13,15 @@ use cli::wire::{
 };
 use futures::future;
 use gpui::{App, Context, Entity, Subscription, Task};
+use logic::search::{self, Catalog};
 use lyrics::romanize::{Romanizer, Scripts};
 use music::link::Linked;
 use music::{
-    Found, ItemId, Lyrics as Sheet, LyricsHit, MediaKind, MusicApi, MusicProvider, RadioSeed,
-    Track, TrackId,
+    Encoding, Found, ItemId, Lyrics as Sheet, LyricsHit, MediaKind, MusicApi, MusicProvider,
+    RadioSeed, Track, TrackId,
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::search::{self, Catalog};
 use crate::{
     Addition, Hit, Io, Library, LibraryPart, LyricsState, Origin, Playback, PlaybackState,
     QueueKind, QueuePlacement, QueuePosition, Repeat, Session, SessionState, Shelf, Sonora, Whence,
@@ -833,7 +833,10 @@ impl Control {
             Linked::Track(_) | Linked::Album(_) | Linked::Playlist(_) | Linked::Artist(_) => {
                 Ok(Source::Link(link, linked))
             }
-            Linked::User(_) | Linked::Jam(_) | Linked::Short => Err(Failure::Unqueueable(link)),
+            // A station has no list to queue: it is picked as it plays.
+            Linked::Station(_) | Linked::User(_) | Linked::Jam(_) | Linked::Short => {
+                Err(Failure::Unqueueable(link))
+            }
         }
     }
 
@@ -972,10 +975,11 @@ fn typed(ids: Vec<String>) -> Vec<TrackId> {
 }
 
 /// A search hit as the command line lists it, or `None` for one with no link to act on, as an
-/// artist drawn from a track that names no id or a radio station.
+/// artist drawn from a track that names no id or a radio station. A provider's station has no
+/// list a command could queue.
 fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
     let (kind, media, id, title, by, duration) = match hit {
-        Hit::Station(_) => return None,
+        Hit::Radio(_) | Hit::Station(_) => return None,
         Hit::Song(track) => (
             Kind::Song,
             MediaKind::Track,
@@ -1091,6 +1095,31 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
         provider,
         liked: id.is_some_and(|id| sonora.library.read(cx).saved(id)),
         origin: playback.origin(cx).map(wire_origin),
+        audio: audio(playback, cx).map(Box::new),
+    })
+}
+
+/// What Sonora knows of the sound it plays itself: how the track is encoded and where it goes.
+/// `None` while another device plays it.
+fn audio(playback: &Playback, cx: &App) -> Option<wire::Audio> {
+    if playback.steered(cx).is_some() {
+        return None;
+    }
+    let track = playback.track_signal()?;
+    let sonora = Sonora::global(cx);
+    let direct = match track {
+        Some(track) => track.direct,
+        // Soloist reports nothing about a track, and only ever plays the provider's
+        None => !playback.local_active() && sonora.soloist.read(cx).plays(cx),
+    };
+    let encoding = track.and_then(|track| track.encoding);
+    Some(wire::Audio {
+        codec: encoding.and_then(Encoding::codec).map(str::to_owned),
+        sample_rate: track.map(|track| track.rate),
+        bit_depth: encoding.and_then(Encoding::depth),
+        bitrate: encoding.and_then(Encoding::kbps),
+        transcoded: track.and_then(|track| track.converted),
+        output_device: sonora.outputs.read(cx).label(direct),
     })
 }
 
@@ -1227,6 +1256,7 @@ fn wire_origin(origin: &Origin) -> wire::Origin {
         Whence::CollectionRadio(RadioSeed::Album) => wire::OriginKind::AlbumRadio,
         Whence::CollectionRadio(RadioSeed::Playlist) => wire::OriginKind::PlaylistRadio,
         Whence::CollectionRadio(RadioSeed::Artist) => wire::OriginKind::ArtistRadio,
+        Whence::Station => wire::OriginKind::Station,
         Whence::Saved => wire::OriginKind::Liked,
         Whence::Local => wire::OriginKind::Local,
     };
@@ -1296,7 +1326,8 @@ fn local_source(hit: Hit) -> Option<Source> {
             playlist.name,
             Linked::Playlist(playlist.id.to_string()),
         )),
-        Hit::Station(station) => Some(Source::Track(Box::new(station.track()))),
+        Hit::Radio(station) => Some(Source::Track(Box::new(station.track()))),
+        Hit::Station(_) => None,
     }
 }
 
@@ -1391,7 +1422,7 @@ async fn fetch(
                 }
             })
         }
-        Linked::User(_) | Linked::Jam(_) | Linked::Short => {
+        Linked::Station(_) | Linked::User(_) | Linked::Jam(_) | Linked::Short => {
             return Err(Missed {
                 failure: Failure::Unqueueable(link),
                 error: None,

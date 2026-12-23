@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Axis, Div, ElementId, Entity, Interactivity, MouseButton, MouseMoveEvent,
@@ -49,6 +51,10 @@ pub struct Scroller {
     keep: Option<usize>,
     /// The key each direct child anchors its hold by, when it is not the child's position.
     keys: Option<Vec<usize>>,
+    /// Chrome laid over the region where it stands rather than scrolled with the content.
+    overlay: Option<AnyElement>,
+    /// The offsets the reader's scroll glides through rather than lands in.
+    snap_past: Option<Range<Pixels>>,
 }
 
 impl Scroller {
@@ -73,6 +79,8 @@ impl Scroller {
             reflowed: false,
             keep: None,
             keys: None,
+            overlay: None,
+            snap_past: None,
         }
     }
 
@@ -190,6 +198,23 @@ impl Scroller {
         self.fade_bottom = height.max(Pixels::ZERO);
         self
     }
+
+    /// Lays `overlay` over the content and under the scrollbar, in the region's own place rather
+    /// than the content's, for chrome pinned over what scrolls by. It stays out of the content,
+    /// so it neither counts toward the scroll range nor takes a child's place in a hold. It
+    /// positions itself absolutely and is clipped to the region.
+    pub fn overlay(mut self, overlay: impl IntoElement) -> Self {
+        self.overlay = Some(overlay.into_any_element());
+        self
+    }
+
+    /// Keeps the region from standing inside the offsets of `band`, in the positive pixels
+    /// `Scrollbar::offset` reports. A scroll that would land inside it, by whatever input, glides
+    /// on through to the end it was heading for, in the same motion.
+    pub fn snap_past(mut self, band: Range<Pixels>) -> Self {
+        self.snap_past = Some(band);
+        self
+    }
 }
 
 impl Styled for Scroller {
@@ -231,6 +256,8 @@ impl RenderOnce for Scroller {
             reflowed,
             keep,
             keys,
+            overlay,
+            snap_past,
         } = self;
         let hold = hold.filter(|_| owns_scroll);
         let key = |place: usize| match &keys {
@@ -252,6 +279,7 @@ impl RenderOnce for Scroller {
             if let Some(top) = top_inset {
                 bar.set_track_top(top, cx);
             }
+            bar.snap_past(snap_past);
         });
         let scroll = bar.read(cx).scroll().clone();
         // Read from the bar, which follows a self-scrolling `list` as well as a scrolled area.
@@ -293,10 +321,7 @@ impl RenderOnce for Scroller {
             })
             .on_scroll(move |event: &ScrollEvent, window, cx| {
                 mark_scrolling(cx);
-                match event.delta.precise() {
-                    true => gliding.update(cx, |bar, _| bar.stirred()),
-                    false => gliding.update(cx, |bar, _| bar.nudge(window)),
-                }
+                gliding.update(cx, |bar, _| bar.heard(event, window));
             })
             .children(children);
 
@@ -347,6 +372,9 @@ impl RenderOnce for Scroller {
                         |this| this.fade_edges(fade_top_end, fade_bottom_end),
                     )
                     .child(surface),
+            )
+            .children(
+                overlay.map(|overlay| div().absolute().inset_0().overflow_hidden().child(overlay)),
             )
             .child(bar)
     }

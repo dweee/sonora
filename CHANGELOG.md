@@ -10,6 +10,84 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Sign in to Qobuz to search and play its catalog in hi-res.
+- Smart shuffle mixes recommended songs into playlists and your liked songs.
+- Edit a Jellyfin server's address or sign-in, and give it a name.
+- Windows media widgets can toggle shuffle and repeat.
+- Radio stations show unsynced lyrics for the song on air.
+- Last.fm connects in the browser, with no API key or Pro account.
+- Start and join Spotify Jams while Soloist plays Spotify.
+- `sonora current` shows the codec, sample rate, transcoding and output device.
+- Discord shows the exact release cover for local files with MusicBrainz tags.
+
+### Changed
+
+- Plain lyrics you scroll yourself stay put until you press follow.
+- The mini player's heart sits beside its close button.
+
+### Fixed
+
+- Output devices stay listed while Direct to hardware holds a DAC on Linux.
+- Plain lyrics scroll smoothly instead of a pixel at a time.
+- Stay awake while playing keeps Linux Mint and MATE from suspending.
+- Soloist no longer stutters in a loop after sleep or a network change.
+- Touchpad volume swipes turn gently and follow natural scrolling.
+- Touchpad scrolling on Linux is faster, glides further and stops under resting fingers.
+- Screen readers and accessibility tools on Wayland see window bounds.
+- Blurred visualizer bars no longer flicker dark along the bottom of the player.
+- Spotify keeps working after the computer wakes from a long sleep.
+
+## [0.55.1] - 2026-12-20
+
+### Added
+
+- Turn on a limiter in the advanced equalizer to boost without clipping.
+- Find lyrics from Genius, the crowd-annotated lyrics catalogue.
+- Radio stations show the logo uploaded for them on Navidrome.
+- Volume mixers on Linux show the song Sonora is playing.
+- Edit a Subsonic server's address or sign-in, and give it a name.
+
+### Fixed
+
+- On macOS the mini player stays on top when you switch apps.
+- In Now playing the view picker glides smoothly.
+- The mini player button is gone from the player bar unless you add it back.
+- A see-through mini player shows the desktop instead of a white or black fill.
+- On wide windows the folded page header stays within the song list.
+
+## [0.55.0] - 2026-12-18
+
+### Added
+
+- Control music in an always-on-top mini player with artwork, lyrics, queue and a remembered window position.
+- Play Apple Music stations, which keep going for as long as you listen.
+- Scale the whole interface, icons included, in Settings → Appearance.
+- See new releases from artists you follow on YouTube Music.
+- Turn on Spatialize Stereo for Sonora in Control Center on macOS.
+
+### Changed
+
+- Instrumental breaks in synced lyrics show springy, breathing dots instead of notes.
+- The account menu is only as wide as its rows, with no gap before a submenu's arrow.
+
+### Fixed
+
+- Better lyrics arriving mid-song fade in only the lines they change.
+- Emoji show up on Fedora 43 and newer instead of blank space.
+- Picking a Spotify Connect speaker after a long pause no longer spins forever.
+- Opus files play at their intended volume instead of too loud and clipping.
+- Navidrome playlists sort by when songs joined the playlist, not the library.
+- Scrolling past an album or playlist header never leaves it stuck half folded.
+- The desktop no longer shows through the top corners of Settings on a see-through window.
+- Finishing a sign-in on Windows no longer drops a click or key press.
+- The Korean and Turkish translations are complete again.
+
+## [0.54.0] - 2026-12-15
+
+### Added
+
+- Join a Session whatever streaming service you and the others listen on.
+- Copy link on a song, album or artist offers a Sonora link that opens on any service, through sono.rs.
+- Settings → Appearance has a Background image. Pick a picture or an animated GIF and it shows behind the whole app, and Opacity sets how much of it shows.
 - Show or hide the sidebar with Cmd+B, or Ctrl+B on Linux and Windows.
 - Jump to Home, Recents, your library pages and Radio with keyboard shortcuts.
 - Album and playlist pages show their blurred cover behind the header.
@@ -17,6 +95,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Songs, Liked Songs, History, Radio and Releases show the accent colour behind the header.
 - Keep a file's date when editing its tags, so it holds its place.
 - Remove songs you already played from the queue history.
+- A song's page tells your plays, like date, playlists and download of it.
+- Song pages show the first comments, and seed a radio from the header.
+- SoundCloud song pages draw the waveform, and comments pop up along it.
+- Times and links in a SoundCloud song's description can be pressed.
+- YouTube Music song pages name the album and every artist.
 - Sign in to SoundCloud to play your likes, playlists, albums and followed artists.
 - SoundCloud artist pages list their singles and playlists, loading more as you scroll.
 - A SoundCloud song's album name opens the album it came out on.
@@ -33,6 +116,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The player's song title opens a SoundCloud song's own page.
 - A song's page has buttons to like it and open its comments.
 - Filter albums and playlists to your favorites only.
+- Sonora updates Soloist to the build Spotify publishes when it starts.
+- Select several songs in the queue, with Ctrl and Shift, and move them together.
+- Drag several songs at once to a new place in a playlist or the queue.
+- Deezer tracks show their bit depth or bit rate in the signal path.
+- Place buttons in the middle of the title bar, where Search becomes a field to type in.
+- Show compact headers when scrolling down in playlist, albums, and artist pages.
+- Switch between your YouTube channels and Google accounts from Settings or the account menu.
 
 ### Changed
 
@@ -50,11 +140,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Local releases sort by their full tagged date, not only the year.
 - Search suggestions show songs, artists and albums as each one arrives.
 - A song's page leaves out genres, tempo and other details its service lacks.
+- Song pages are redesigned around the song's album, credits and similar songs.
 - Liked songs start at once from their pin once the library has loaded.
 - Local and Deezer artists no longer show an empty About the artist card.
+- Drag either sidebar smoothly all the way closed.
 
 ### Fixed
 
+- A first launch opens the sign-in page again instead of starting YouTube Music as a guest.
+- Apple Music shows every album in your library and favorites, including ones Apple lists with only a name.
+- On Linux, Sonora names its audio stream, so volume mixers list it as Sonora and remember its volume, and Discord screen share can find it.
 - Scrolling on macOS no longer falls a frame behind the trackpad or stalls while the window keeps redrawing.
 - Playing something new through Soloist no longer brings back songs left in your Spotify queue from before.
 - Album grids no longer jitter while a sidebar opens or closes.
@@ -63,7 +158,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Dragging several selected songs onto a playlist or the queue takes all of them.
 - Sidebars open and close at the chosen animation speed.
 - The window has rounded corners on GNOME, which draws no frame of its own.
+- Vowel marks and conjuncts in Hindi and other Indic scripts stay whole on the sung lyrics line.
+- Sung lyrics keep cursive and top-bar scripts (such as Hindi, Bengali, Punjabi and Arabic in mixed lines) shaped whole as words swell.
+- Romanized lyrics no longer show detached virama or diacritic marks.
 - Letters like "fi" and "fl" no longer overlap on the sung lyrics line.
+- A name written with reversed text no longer flips the line it is in.
 - Search suggestions no longer offer artists whose page opens nothing.
 - Local playlist counts stay in sync when adding tracks again.
 - The buttons on the Customize panels page sit centred in full rows instead of leaning to one side.
@@ -76,11 +175,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Leaving Customize panels no longer flashes a remove badge under the pointer.
 - Lyrics no longer jump a pixel as a new line settles into place.
 - Comment, like and play counts write their fraction the way your language does, as in 2,7K in German.
+- With Soloist, Spotify Connect shows recently played tracks from Sonora, and jumping within the queue keeps the current playlist and queue intact.
+- Queue history removals no longer scroll back to the playing song.
+- A reshuffled queue no longer lists songs twice after a restart.
+- The Korean, Indonesian and Persian translations are complete again.
 
 ## [0.53.0] - 2026-12-08
 
 ### Added
 
+- Place buttons beside the fullscreen button, which you can now move too.
 - Put a `banner.jpg`, `banner.jpeg`, `banner.png` or `banner.webp` file in a local artist's folder to set the banner on their artist page.
 - With Apple Music and Spotify, an Editors' Picks shelf on Home opens a page of what the service's editors picked as new: fresh albums, new songs and updated playlists, with Apple's featured picks in a larger row at the top. Add the page to the sidebar from Customize panels.
 - A New Releases shelf on Home shows the latest from the artists you follow and opens the full list from its title.
@@ -106,7 +210,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Listens sent to ListenBrainz from a streaming service name the service and link to the song on it, and every listen carries the credited artists, the track and disc number and the MusicBrainz release group and track when they are known.
 - Opening an M3U or M3U8 playlist file plays the music files it lists, and dropping one on the queue queues them all. Sonora shows up in Open With for playlist files as well. Dropping a folder on the queue adds all the music files directly inside it.
 - `"scrobble_percent"` in settings.json sets how much of a song has to play before it scrobbles, from 50 to 100, and `"scrobble_four_minutes": false` stops four minutes of listening from scrobbling a long song early.
-- Join a Session whatever streaming service you and the others listen on.
 
 ### Changed
 
@@ -3240,7 +3343,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Initial release: a native Spotify client with playback, an interactive queue, the saved library,
 search, album, playlist, artist and song pages, context menus and adaptive theming.
 
-[unreleased]: https://github.com/sonorahq/sonora/compare/v0.53.0...HEAD
+[unreleased]: https://github.com/sonorahq/sonora/compare/v0.55.1...HEAD
+[0.55.1]: https://github.com/sonorahq/sonora/compare/v0.55.0...v0.55.1
+[0.55.0]: https://github.com/sonorahq/sonora/compare/v0.54.0...v0.55.0
+[0.54.0]: https://github.com/sonorahq/sonora/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/sonorahq/sonora/compare/v0.52.0...v0.53.0
 [0.52.0]: https://github.com/sonorahq/sonora/compare/v0.51.1...v0.52.0
 [0.51.1]: https://github.com/sonorahq/sonora/compare/v0.51.0...v0.51.1

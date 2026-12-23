@@ -79,11 +79,12 @@ impl Tracks for DetailTracks {
         )
     }
 
-    /// Your own playlist's songs come in the order its provider says. Anyone else's playlist is
-    /// in its curator's order, and an album's never by when they were added.
+    /// The songs of a playlist the listener fills by hand come in the order its provider says.
+    /// Anyone else's playlist is in its curator's order, a smart playlist in its rules' order,
+    /// and an album's never by when they were added.
     fn arrival(&self, cx: &App) -> Option<Arrival> {
         let detail = self.0.read(cx);
-        if detail.kind() != Some(Collection::Playlist) || !detail.playlist()?.owned {
+        if detail.kind() != Some(Collection::Playlist) || !detail.playlist()?.takes_tracks() {
             return None;
         }
         let shelf = Shelf::of(detail.id()?);
@@ -123,8 +124,9 @@ pub(crate) struct DetailView {
     settings: Entity<AppSettings>,
     section: &'static str,
     sorted: Option<String>,
-    /// The row the listener last moved and the track on it, kept picked across rebuilds.
-    moved: Option<(usize, music::TrackId)>,
+    /// The first row of the run the listener last moved and the tracks on it, kept picked
+    /// across rebuilds.
+    moved: Option<(usize, Vec<music::TrackId>)>,
     shown: Option<ItemId>,
     context_menu: Option<Point<Pixels>>,
     cover_viewer: Entity<CoverViewer>,
@@ -299,6 +301,7 @@ impl DetailView {
             }
             TableEvent::Removed => this.table.drop_picked(cx),
             TableEvent::Moved { from, to } => this.move_track(*from, *to, cx),
+            TableEvent::MovedMany { rows, gap } => this.move_tracks(rows.clone(), *gap, cx),
             TableEvent::MoveRefused => {
                 let key = match this.detail.read(cx).reorder(cx) {
                     Reorder::Ruled => "toast-playlist-reorder-ruled",
@@ -361,20 +364,23 @@ impl DetailView {
         });
     }
 
-    /// Rebuilds the rows with nothing picked, except a row the listener just moved, which
-    /// stays picked while the pick and the track are still on it, so the next Alt+arrow moves
-    /// it on.
+    /// Rebuilds the rows with nothing picked, except the rows the listener just moved, which
+    /// stay picked while the pick and the tracks are still on them, so the next Alt+arrow or
+    /// drag moves them on.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let tracks = self.detail.read(cx).tracks();
-        let picked = self.table.read(cx).delegate().selected();
-        let moved = self.moved.take().filter(|(row, id)| {
-            picked == Some(*row) && tracks.get(*row).and_then(|track| track.id.as_ref()) == Some(id)
+        let picked = self.table.read(cx).delegate().picked();
+        let moved = self.moved.take().filter(|(at, ids)| {
+            picked.iter().copied().eq(*at..at + ids.len())
+                && ids.iter().enumerate().all(|(offset, id)| {
+                    tracks.get(at + offset).and_then(|track| track.id.as_ref()) == Some(id)
+                })
         });
         self.table.update(cx, |table, cx| {
             let delegate = table.delegate_mut();
             delegate.clear_selection();
-            if let Some((row, _)) = &moved {
-                delegate.select(*row);
+            if let Some((at, ids)) = &moved {
+                delegate.select_span(*at, at + ids.len() - 1);
             }
             table.rebuild(cx);
         });
@@ -389,15 +395,40 @@ impl DetailView {
         if !started {
             return;
         }
-        let id = self
+        self.keep_moved(to, 1, cx);
+    }
+
+    /// Moves a playlist selection, and picks the moved rows at their new place once the move
+    /// has started.
+    fn move_tracks(&mut self, rows: Vec<usize>, gap: usize, cx: &mut Context<Self>) {
+        let landed = self
+            .detail
+            .update(cx, |detail, cx| detail.move_tracks(&rows, gap, cx));
+        if let Some(at) = landed {
+            self.keep_moved(at, rows.len(), cx);
+        }
+    }
+
+    /// Picks the `count` rows that landed at `at` and remembers their tracks, so a rebuild
+    /// keeps them picked.
+    fn keep_moved(&mut self, at: usize, count: usize, cx: &mut Context<Self>) {
+        if count == 0 {
+            return;
+        }
+        let last = at + count - 1;
+        let ids = self
             .detail
             .read(cx)
             .tracks()
-            .get(to)
-            .and_then(|track| track.id.clone());
-        self.moved = id.map(|id| (to, id));
+            .iter()
+            .skip(at)
+            .take(count)
+            .map(|track| track.id.clone())
+            .collect::<Option<Vec<_>>>()
+            .filter(|ids| ids.len() == count);
+        self.moved = ids.map(|ids| (at, ids));
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().select(to);
+            table.delegate_mut().select_span(at, last);
             cx.notify();
         });
     }
@@ -441,7 +472,7 @@ impl DetailView {
         TableMemory::of(&key).restore(&self.settings, &self.table, cx);
     }
 
-    fn header(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn header(&self, window: &Window, cx: &Context<Self>) -> PageHero {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let header = self.detail.read(cx).header();
@@ -548,15 +579,6 @@ impl DetailView {
                 .left()
                 .menu(menu.lead(folded))
         });
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap(ACTION_GAP)
-            .child(play)
-            .children(shuffle)
-            .children(library)
-            .children(download)
-            .children(overflow);
 
         let cover = header.and_then(|header| header.cover.clone());
         let detail = self.detail.read(cx);
@@ -593,7 +615,11 @@ impl DetailView {
             .when_some(view_cover, |hero, on_cover| hero.on_cover_click(on_cover))
             .eyebrow(eyebrow)
             .meta(strip)
-            .actions(actions)
+            .action(play)
+            .actions(shuffle)
+            .actions(library)
+            .actions(download)
+            .actions(overflow)
             .drag_start(move |event, window, cx| {
                 window.prevent_default();
                 view.update(cx, |this, cx| {
@@ -602,7 +628,6 @@ impl DetailView {
                 })
                 .ok();
             })
-            .into_any_element()
     }
 
     /// Opens the album's or the playlist's `large` cover in the viewer.
@@ -877,7 +902,7 @@ impl Render for DetailView {
         });
 
         let rails = self.recommended(cx);
-        let stage = self.stage(window, cx);
+        let stage = self.stage(cx);
         let release_at = self
             .detail
             .read(cx)
@@ -898,7 +923,7 @@ impl Render for DetailView {
                     .hold()
                     .pt(inset)
                     .pb(inset)
-                    .child(stage)
+                    .sticky_header(stage, self.header(window, cx), window, cx)
                     // The countdown keeps its place while it is away, so the table stays the
                     // page's third child and its rows are measured from the same child each frame.
                     .child(div().when_some(countdown, |this, pill| {
@@ -926,11 +951,11 @@ impl DetailView {
     /// The hero with its cover washed down to its colours behind it. The banner's room is kept
     /// while the header loads, so the skeleton stands where the hero will, and a header with no
     /// cover goes without.
-    fn stage(&self, window: &Window, cx: &Context<Self>) -> Stage {
+    fn stage(&self, cx: &Context<Self>) -> Stage {
         let header = self.detail.read(cx).header();
         let cover = header.map(|header| header.cover.clone());
         let preview = header.and_then(|header| header.cover_preview.clone());
-        Stage::new(self.header(window, cx), &self.scrollbar).map(|stage| match cover {
+        Stage::backdrop(&self.scrollbar).map(|stage| match cover {
             Some(None) => stage,
             cover => stage.cover(cover.flatten(), preview),
         })

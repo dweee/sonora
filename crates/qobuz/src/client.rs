@@ -14,8 +14,9 @@ use md5::{Digest as _, Md5};
 use music::features::IsrcLookup;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverSize, Credit,
-    Encoding, Found, Isrc, MediaKind, MusicApi, Offer, Page, Pages, Playlist, PlaylistDetail,
-    Quality, SavedArtist, SearchPart, Stream, Track, Unsubscribed, UserProfile, distinct_covers,
+    Encoding, Found, Isrc, MediaKind, MusicApi, Offer, Page, Pages, PlayedFrom, Playlist,
+    PlaylistDetail, Quality, SavedArtist, SearchPart, Stream, Track, Unsubscribed, UserProfile,
+    distinct_covers,
 };
 use serde_json::{Value, json};
 
@@ -538,7 +539,7 @@ impl MusicApi for QobuzClient {
 
     /// Tells Qobuz a stream has started, at the format it was granted. A track the player never
     /// asked a url for has nothing to report.
-    async fn report_play(&self, track_id: &str, _playlist_id: Option<&str>) -> Result<()> {
+    async fn report_play(&self, track_id: &str, _from: Option<PlayedFrom<'_>>) -> Result<()> {
         let Some(granted) = self.granted(track_id) else {
             return Ok(());
         };
