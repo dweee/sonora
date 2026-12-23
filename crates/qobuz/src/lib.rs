@@ -17,6 +17,7 @@ mod playback;
 mod wire;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
@@ -33,6 +34,15 @@ pub use client::QobuzClient;
 /// The address the sign-in form names. Qobuz is one service, so the form asks only for the
 /// account.
 const SERVICE: &str = "https://www.qobuz.com";
+
+/// Whether the app can open a browser window for the sign-in, which the app sets at start-up.
+static BROWSER: AtomicBool = AtomicBool::new(false);
+
+/// Tells Qobuz whether the app can show a browser window for a sign-in. Without one the form asks
+/// for the email and password instead.
+pub fn allow_browser_sign_in(allowed: bool) {
+    BROWSER.store(allowed, Ordering::Relaxed);
+}
 
 /// Qobuz as the app sees it before an account is chosen: how to sign in, and the session a
 /// sign-in or a stored one opens.
@@ -138,13 +148,14 @@ impl MusicProvider for QobuzProvider {
 
     /// The form names Qobuz's own address, so it asks for the email and password alone.
     fn sign_in_options(&self) -> Vec<SignIn> {
-        if music::challenge::available() {
+        if BROWSER.load(Ordering::Relaxed) {
             return vec![SignIn::Default];
         }
         vec![SignIn::Credentials {
             server: SERVICE.to_owned(),
             username: String::new(),
             password: String::new(),
+            name: None,
         }]
     }
 

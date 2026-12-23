@@ -195,30 +195,22 @@ impl RadioView {
             .accent()
             .when(Stage::shown(cx), PageHero::shadowed)
             .meta(HeroMetaStrip::new().text(t!("count-stations", count = count)))
-            .actions(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("radio-create")
-                            .outline()
-                            .icon("icons/plus.svg")
-                            .label(t!("station-create"))
-                            .on_click(|_, window, cx| {
-                                StationEditor::open(StationEdit::Create, window, cx)
-                            }),
-                    )
-                    .when(exportable, |actions| {
-                        actions.child(
-                            Button::new("radio-export")
-                                .outline()
-                                .icon("icons/upload.svg")
-                                .tooltip("stations-export")
-                                .on_click(|_, _, cx| export(cx)),
-                        )
-                    }),
+            .action(
+                Button::new("radio-create")
+                    .outline()
+                    .icon("icons/plus.svg")
+                    .label(t!("station-create"))
+                    .on_click(|_, window, cx| StationEditor::open(StationEdit::Create, window, cx)),
             )
+            .when(exportable, |hero| {
+                hero.action(
+                    Button::new("radio-export")
+                        .outline()
+                        .icon("icons/upload.svg")
+                        .tooltip("stations-export")
+                        .on_click(|_, _, cx| export(cx)),
+                )
+            })
             .into_any_element()
     }
 
@@ -264,7 +256,7 @@ impl RadioView {
             SharedString::from(format!("radio-station-{}", listed.key())),
             SharedString::from(listed.station.name.clone()),
         )
-        .cover(listed.station.cover.clone())
+        .cover(listed.station.artwork().map(str::to_owned))
         .fallback("icons/radio.svg")
         .tint(tint)
         .hint()
@@ -413,10 +405,12 @@ impl Render for RadioView {
         let page = Page::new("radio-page", &self.scrollbar)
             .pt(inset)
             .pb(inset)
+            // The list meets the hero the way every other track table does, and only cards keep
+            // a gap below it
             .child(
                 Stage::new(self.header(cx), &self.scrollbar)
                     .accent()
-                    .pb(inset),
+                    .when(mode == Mode::Grid, |stage| stage.pb(inset)),
             )
             .map(|page| match mode {
                 Mode::Grid => page.child(self.cards(&shown, &dial, moving, window, cx)),

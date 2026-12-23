@@ -1,14 +1,18 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
+use std::path::PathBuf;
+
 use gpui::{
-    AnyElement, App, Context, Div, Hsla, Pixels, SharedString, Window, div, px, relative, svg,
+    AnyElement, App, Context, Div, Hsla, PathPromptOptions, Pixels, SharedString, Window, div, px,
+    relative, svg,
 };
 use i18n::t;
 use router::{Destination, navigate};
-use state::SYSTEM_FONT;
+use state::{Outcome, SYSTEM_FONT, Toasts};
 use ui::{
-    ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_TRANSPARENCY, MIN_FONT, MenuItem,
-    OptionCard, Pace, Picker, Rounding, RowSize, Scrubber, Stillness, Switch, Theme, ThemeKind,
+    ActiveTheme as _, Button, Label, Look, MAX_FONT, MAX_SCALE, MAX_TRANSPARENCY, MIN_FONT,
+    MIN_SCALE, MenuItem, OptionCard, Pace, Picker, Rounding, RowSize, SCALE_STEP, Scrubber,
+    Stillness, Switch, Theme, ThemeKind,
 };
 
 use super::Row;
@@ -43,6 +47,7 @@ impl SettingsView {
             Group::new("settings-icons").cards(Slot::Icons),
             Group::new("settings-corners").cards(Slot::Corners),
             Group::new("settings-group-interface").rows([
+                Slot::Scale,
                 Slot::Font,
                 Slot::RowSize,
                 Slot::Motion,
@@ -50,7 +55,7 @@ impl SettingsView {
                 Slot::Panels,
             ]),
             Group::new("settings-group-window").rows(
-                [Slot::Opacity, Slot::Blur]
+                [Slot::BackgroundImage, Slot::Opacity, Slot::Blur]
                     .into_iter()
                     .chain(Self::decoration_slots()),
             ),
@@ -236,7 +241,8 @@ impl SettingsView {
     pub(super) fn blur_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let look = self.look(cx);
         let overrides = self.settings.read(cx).theme_overrides();
-        let opaque = !look.transparent && !ui::COMPOSITOR_OPACITY;
+        let backed = self.settings.read(cx).background_image().is_some();
+        let opaque = (!look.transparent || backed) && !ui::COMPOSITOR_OPACITY;
         let window = ui::WindowBlur::supported(cx).then(|| {
             let overrides = overrides.clone();
             Button::new("blur-window")
@@ -293,6 +299,43 @@ impl SettingsView {
                 .children(window.into_iter().chain([interface])),
         )
         .into_any_element()
+    }
+
+    /// How large the whole interface draws, stepped by a tenth of the display's own scale.
+    pub(super) fn scale_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scale = self.settings.read(cx).interface_scale();
+        let step = |delta: f32| {
+            let wanted = (scale + delta).clamp(MIN_SCALE, MAX_SCALE);
+            (wanted != scale).then_some(wanted)
+        };
+
+        let stepper = Stepper::new(
+            Label::new(percent(scale))
+                .steady([percent(MIN_SCALE), percent(MAX_SCALE)])
+                .spoken("settings-scale-value"),
+            [
+                (
+                    "scale-smaller",
+                    t!("settings-scale-smaller"),
+                    step(-SCALE_STEP),
+                ),
+                (
+                    "scale-larger",
+                    t!("settings-scale-larger"),
+                    step(SCALE_STEP),
+                ),
+            ],
+        )
+        .group("settings-scale", t!("settings-scale"))
+        .on_step(cx.listener(move |this, wanted: &f32, window, cx| {
+            let scale = *wanted;
+            this.settings
+                .update(cx, |settings, cx| settings.set_interface_scale(scale, cx));
+            window.set_zoom(this.settings.read(cx).interface_scale(), cx);
+            cx.notify();
+        }));
+
+        Row::new(t!("settings-scale"), stepper).into_any_element()
     }
 
     /// The text in one row: the size's stepper, then the typeface's picker.
@@ -392,6 +435,114 @@ impl SettingsView {
                     }),
             )
             .into_any_element()
+    }
+
+    /// The image behind the window: a button that picks one, and once there is one its file's
+    /// name, a button that picks another and one that takes it away.
+    pub(super) fn background_image_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let name = self
+            .settings
+            .read(cx)
+            .background_image()
+            .map(|path| match path.file_name() {
+                Some(name) => SharedString::from(name.to_string_lossy().into_owned()),
+                None => SharedString::from(path.to_string_lossy().into_owned()),
+            });
+        let label = match name {
+            Some(_) => t!("settings-background-image-change"),
+            None => t!("settings-background-image-choose"),
+        };
+        let choose = Button::new("background-image-choose")
+            .label(label)
+            .small()
+            .outline()
+            .on_click(cx.listener(|this, _, window, cx| this.choose_background_image(window, cx)));
+
+        let control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .when_some(name, |this, name| {
+                this.child(
+                    Label::new(name)
+                        .spoken("settings-background-image-name")
+                        .min_w_0()
+                        .max_w(theme.metrics.cover)
+                        .truncate()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    Button::new("background-image-remove")
+                        .ghost()
+                        .small()
+                        .icon("icons/x.svg")
+                        .tint(theme.muted_foreground)
+                        .tooltip("settings-background-image-remove")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.background_task = None;
+                            this.set_background_image(None, cx);
+                        })),
+                )
+            })
+            .child(choose);
+
+        Row::new(t!("settings-background-image"), control).into_any_element()
+    }
+
+    /// Asks for an image file and lays it behind the window once it decodes. A file that does
+    /// not decode is refused with a toast and leaves the current background as it was.
+    fn choose_background_image(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let room = crate::chrome::wallpaper::room(window, cx);
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        self.background_task = Some(cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(error)) => {
+                    log::warn!("settings: cannot open the file dialog: {error:#}");
+                    cx.update(|cx| Toasts::show(Outcome::Failed, "toast-file-dialog-failed", cx));
+                    None
+                }
+                _ => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let decoded = cx
+                .update(|cx| crate::chrome::wallpaper::decode_pick(path.clone(), room, cx))
+                .await;
+            this.update(cx, |this, cx| match decoded {
+                Ok(image) => {
+                    crate::chrome::wallpaper::hand_over(path.clone(), image, cx);
+                    this.set_background_image(Some(path), cx);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "settings: cannot show {} behind the window: {error}",
+                        path.display()
+                    );
+                    Toasts::show(Outcome::Failed, "toast-background-image-failed", cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Stores the background image and draws the theme again, since the window is thinned over
+    /// an image by the image's own transparency.
+    fn set_background_image(&mut self, image: Option<PathBuf>, cx: &mut Context<Self>) {
+        let overrides = self.settings.update(cx, |settings, cx| {
+            settings.set_background_image(image, cx);
+            settings.theme_overrides()
+        });
+        Theme::set(self.look(cx), &overrides, cx);
+        cx.notify();
     }
 
     pub(super) fn opacity_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -711,6 +862,11 @@ fn centred(content: impl IntoElement) -> Div {
         .items_center()
         .justify_center()
         .child(content)
+}
+
+/// An interface scale as the percent its stepper shows.
+fn percent(scale: f32) -> SharedString {
+    t!("unit-percent", value = (scale * 100.).round() as i64)
 }
 
 /// A font size as the pixels its stepper shows.

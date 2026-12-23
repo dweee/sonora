@@ -8,19 +8,22 @@ use gpui::{
     MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, WeakEntity, Window, div,
 };
 use i18n::t;
-use input::{SEARCH_CONTEXT, SearchQueue};
-use music::{Album, Playlist, SavedArtist, Track};
+use input::{OpenSearch, SEARCH_CONTEXT, SearchQueue};
+use music::{Album, Playlist, SavedArtist, Station, Track};
+use router::Destination;
 use state::{
-    AlbumHit, ArtistHit, Genres, Hit, Kind, Listed, Network, Playback, PlaylistHit, Search, Sonora,
+    AlbumHit, AppSettings, ArtistHit, Genres, Hit, Kind, Listed, Network, Picked as _, Playback,
+    PlaylistHit, Search, Slot, Sonora,
 };
 use ui::ActiveTheme as _;
 use ui::Input;
 use ui::{
-    Activate, Button, Card, Cascade, Deck, Deselect, Dismiss, Dropdown, InlineLinks, Label,
-    Pinnable, Popup, Room, Scrollbar, Scroller, SelectLeft, SelectNext, SelectPrevious,
+    Activate, Button, Card, Cascade, Deck, Deselect, Dismiss, Dropdown, FocusFallback, InlineLinks,
+    Label, Pinnable, Popup, Room, Scrollbar, Scroller, SelectLeft, SelectNext, SelectPrevious,
     SelectRight, Separator, Submit, Text, Unfold, VAST, scrolled, snapped,
 };
 
+use crate::chrome::panels::{self, Look};
 use crate::chrome::{Chrome, Sides};
 use crate::shared::ahead::CardAhead as _;
 use crate::shared::artist_links::ArtistLinks as _;
@@ -43,7 +46,7 @@ const SUGGESTED: usize = 6;
 /// How many placeholder rows stand in while the first suggestions load.
 const SUGGESTED_WAITING: usize = 3;
 const ROW_GAP: f32 = 0.25;
-const SONGS: &[Kind] = &[Kind::Song, Kind::Station];
+const SONGS: &[Kind] = &[Kind::Song, Kind::Radio, Kind::Station];
 const ARTISTS: &[Kind] = &[Kind::Artist];
 const RELEASES: &[Kind] = &[Kind::Album, Kind::Playlist];
 use crate::shared::tracks::{PlaybackStatus, playback_status};
@@ -56,20 +59,22 @@ enum HitMenu {
     Album(AlbumHit),
     Playlist(PlaylistHit),
     Artist(ArtistHit),
-    Station(Listed),
+    Radio(Listed),
+    Station(Box<Station>),
 }
 
 impl HitMenu {
-    /// The menu target of `hit`. A station has one only while it is still listed, since its
-    /// menu changes and removes it.
+    /// The menu target of `hit`. A radio station has one only while it is still listed, since
+    /// its menu changes and removes it.
     fn of(hit: &Hit, cx: &App) -> Option<Self> {
         match hit {
-            Hit::Station(station) => Sonora::global(cx)
+            Hit::Radio(station) => Sonora::global(cx)
                 .radio_stations
                 .read(cx)
                 .of(&station.track())
                 .cloned()
-                .map(Self::Station),
+                .map(Self::Radio),
+            Hit::Station(station) => Some(Self::Station(station.clone())),
             Hit::Song(track) => Some(Self::Song(track.clone())),
             Hit::Album(album) => Some(Self::Album(album.clone())),
             Hit::Playlist(list) => Some(Self::Playlist(list.clone())),
@@ -99,8 +104,8 @@ impl Offer {
     }
 }
 
-/// The search page. Typing asks `suggestions`, whose best hits show in a panel under the field,
-/// and only Enter or the Search button asks `search` for the full results the page lists.
+/// The search page and its shared field. Typing asks `suggestions` for the panel under the
+/// field, and submitting asks `search` for the full results and opens the page.
 pub(crate) struct SearchView {
     input: Entity<Input>,
     search: Entity<Search>,
@@ -166,11 +171,29 @@ impl SearchView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&genres, |_, _, cx| cx.notify()).detach();
+        let settings = Sonora::global(cx).settings.clone();
+        let centered = search_in_bar(settings.read(cx));
         let input = cx.new(|cx| {
-            Input::new("search-placeholder", cx)
+            let input = Input::new("search-placeholder", cx)
+                .name("common-search")
                 .icon("icons/search.svg")
-                .clearable()
+                .clearable();
+            match centered {
+                true => input.compact(),
+                false => input,
+            }
         });
+        let placed = Cell::new(centered);
+        cx.observe(&settings, move |this, settings, cx| {
+            let centered = search_in_bar(settings.read(cx));
+            if placed.replace(centered) != centered {
+                this.input.update(cx, |input, cx| {
+                    input.set_compact(centered, cx);
+                });
+                cx.notify();
+            }
+        })
+        .detach();
 
         cx.observe(&input, |this, input, cx| {
             let query = input.read(cx).text().to_owned();
@@ -401,7 +424,14 @@ impl SearchView {
             Some(offer) => self.take(offer, cx),
             None => {
                 let query = self.typed.clone();
+                if query.trim().is_empty() {
+                    return;
+                }
                 self.run(&query, cx);
+                // Opening the page through the shortcut's action keeps the keyboard in the field.
+                if !on_search_page(cx) {
+                    window.dispatch_action(Box::new(OpenSearch), cx);
+                }
             }
         }
     }
@@ -438,15 +468,19 @@ impl SearchView {
             return;
         }
         self.close_panel(cx);
-        window.focus(&self.focus, cx);
+        self.leave_field(window, cx);
     }
 
     /// Moves the keyboard from the field to the page after a press started playback, so Space
     /// pauses what it started instead of typing into the query. A press may already have left the
     /// keyboard nowhere, so the page takes it then too. Losing the field puts the panel away.
     fn leave_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.typing(window, cx) || !self.focus.contains_focused(window, cx) {
-            window.focus(&self.focus, cx);
+        match on_search_page(cx) {
+            true if self.typing(window, cx) || !self.focus.contains_focused(window, cx) => {
+                window.focus(&self.focus, cx)
+            }
+            false if self.typing(window, cx) => FocusFallback::release(window, cx),
+            _ => {}
         }
     }
 
@@ -558,10 +592,9 @@ impl SearchView {
         self.unfold.wrap(body, false, window, cx).into_any_element()
     }
 
-    /// The search field with its panel and the button that runs the full search. Once the page
-    /// is too narrow for two columns of categories, the panel spans the button too, so the
-    /// suggestions get the whole width.
-    fn field(&self, gutter: Sides, window: &Window, cx: &Context<Self>) -> AnyElement {
+    /// Draws the search field and suggestions. A page gutter adds the submit button, which the
+    /// panel spans on a narrow page so the suggestions have the whole width.
+    fn field(&self, gutter: Option<Sides>, window: &Window, cx: &Context<Self>) -> AnyElement {
         let open = self.panel_open(window, cx);
         // A closed panel forgets its rows and height, so the next one unfolds from nothing.
         if !open {
@@ -584,16 +617,6 @@ impl SearchView {
                 }
             }))
             .child(self.input.clone());
-        let button = Button::new("search-submit")
-            .icon("icons/search.svg")
-            .label(t!("search-submit"))
-            .primary()
-            .h(cx.theme().metrics.field)
-            .disabled(self.typed.trim().is_empty())
-            .on_click(cx.listener(|this, _, _, cx| {
-                let query = this.typed.clone();
-                this.run(&query, cx);
-            }));
         let row = || div().flex().items_center().gap_2();
         let dropdown = |anchor: AnyElement| {
             Dropdown::new("search-field", anchor)
@@ -612,7 +635,21 @@ impl SearchView {
                 })
                 .when(open, |this| this.child(self.panel_rows(window, cx)))
         };
-
+        let Some(gutter) = gutter else {
+            return row()
+                .child(dropdown(input.into_any_element()))
+                .into_any_element();
+        };
+        let button = Button::new("search-submit")
+            .icon("icons/search.svg")
+            .label(t!("search-submit"))
+            .primary()
+            .h(cx.theme().metrics.field)
+            .disabled(self.typed.trim().is_empty())
+            .on_click(cx.listener(|this, _, _, cx| {
+                let query = this.typed.clone();
+                this.run(&query, cx);
+            }));
         let width = Page::content_width(window, cx.theme().metrics.inset * 2., cx);
         let field = match shelves::lanes(width) == 1 {
             true => row().child(dropdown(
@@ -628,6 +665,21 @@ impl SearchView {
             .into_any_element()
     }
 
+    /// Draws the shared search input in the title bar with its keyboard controls and suggestions.
+    pub(crate) fn title_field(
+        &self,
+        width: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.search_actions(cx)
+            .w(width)
+            .min_w_0()
+            .child(self.field(None, window, cx))
+            .children(self.hit_menu(cx))
+            .into_any_element()
+    }
+
     fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel_open(window, cx) {
             if let Some(last) = self.offers(cx).len().checked_sub(1) {
@@ -636,7 +688,7 @@ impl SearchView {
             }
             return;
         }
-        if self.search.read(cx).query().trim().is_empty() {
+        if !on_search_page(cx) || self.search.read(cx).query().trim().is_empty() {
             // With no results to step into, Down asks for the panel the page opened without.
             if self.typing(window, cx) && self.dismissed {
                 self.dismissed = false;
@@ -676,6 +728,9 @@ impl SearchView {
                 self.choose(at.checked_sub(1), cx);
                 cx.notify();
             }
+            return;
+        }
+        if !on_search_page(cx) {
             return;
         }
         let Some((column, row)) = self.cursor else {
@@ -733,6 +788,9 @@ impl SearchView {
 
     /// The hit under the results cursor, or the best match when the cursor rests there.
     fn selected_hit(&self, window: &Window, cx: &App) -> Option<Hit> {
+        if !on_search_page(cx) {
+            return None;
+        }
         if self.on_best {
             return self.search.read(cx).best().cloned();
         }
@@ -778,7 +836,7 @@ impl SearchView {
     /// to the top of the search history.
     fn open_hit(&mut self, hit: Hit, cx: &mut Context<Self>) {
         match hit {
-            Hit::Song(_) | Hit::Station(_) => hit.toggle(&self.playback, cx),
+            Hit::Song(_) | Hit::Radio(_) | Hit::Station(_) => hit.toggle(&self.playback, cx),
             Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => {
                 hit.remember(cx);
                 hit.open_page(cx);
@@ -915,10 +973,10 @@ impl SearchView {
     /// it would, and hands the keyboard to the page.
     fn transport(&self, hit: &Hit, me: &WeakEntity<Self>, cx: &App) -> Option<(bool, Play)> {
         let playing = match hit {
-            Hit::Song(_) | Hit::Station(_) => {
+            Hit::Song(_) | Hit::Radio(_) => {
                 self.current(hit) && self.playback_status.1 == Some(true)
             }
-            Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => {
+            Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) | Hit::Station(_) => {
                 self.playback.read(cx).engaged(&hit.origin()?, cx)
             }
         };
@@ -943,6 +1001,7 @@ impl SearchView {
             Hit::Artist(artist) => (Kind::Artist, artist.name.clone(), &[][..]),
             Hit::Album(album) => (Kind::Album, album.name.clone(), &album.artist_refs[..]),
             Hit::Playlist(list) => (Kind::Playlist, list.name.clone(), &[][..]),
+            Hit::Radio(station) => (Kind::Radio, station.name.clone(), &[][..]),
             Hit::Station(station) => (Kind::Station, station.name.clone(), &[][..]),
         };
 
@@ -951,8 +1010,11 @@ impl SearchView {
             .art(theme.metrics.cover * 0.45)
             .cover(cover(hit))
             .when(matches!(kind, Kind::Artist), Card::circle)
-            .when(matches!(kind, Kind::Station), |card| {
+            .when(matches!(kind, Kind::Radio), |card| {
                 card.fallback("icons/radio.svg").stops()
+            })
+            .when(matches!(kind, Kind::Station), |card| {
+                card.fallback(ui::PinKind::Station.icon())
             })
             .eyebrow(kind.noun())
             .size(Text::Title)
@@ -1078,11 +1140,11 @@ impl SearchView {
 
     fn column(&self, kind: Kind, window: &Window, cx: &Context<Self>) -> AnyElement {
         let (id, title, only) = match kind {
-            Kind::Song | Kind::Station => {
+            Kind::Song | Kind::Radio | Kind::Station => {
                 let tuned = self
                     .result_hits(false, cx)
                     .iter()
-                    .any(|hit| hit.kind() == Kind::Station);
+                    .any(|hit| matches!(hit.kind(), Kind::Radio | Kind::Station));
                 let title = match tuned {
                     true => t!("search-songs-stations"),
                     false => t!("nav-songs"),
@@ -1196,7 +1258,7 @@ impl SearchView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let (id, bar) = match only {
-            [Kind::Song, Kind::Station] => ("search-songs", &self.songs),
+            [Kind::Song, Kind::Radio, Kind::Station] => ("search-songs", &self.songs),
             [Kind::Artist] => ("search-artists", &self.artists),
             [Kind::Album, Kind::Playlist] => ("search-albums", &self.albums),
             _ => ("search-all", &self.mixed),
@@ -1305,7 +1367,7 @@ fn kinds(column: usize, stacked: bool) -> &'static [Kind] {
 
 fn column_of(only: &[Kind]) -> usize {
     match only {
-        [Kind::Song, Kind::Station] => 0,
+        [Kind::Song, Kind::Radio, Kind::Station] => 0,
         [Kind::Artist] => 1,
         [Kind::Album, Kind::Playlist] => 2,
         _ => 0,
@@ -1318,7 +1380,8 @@ fn seat(kind: Kind) -> usize {
         Kind::Artist => 1,
         Kind::Album => 2,
         Kind::Playlist => 3,
-        Kind::Station => 4,
+        Kind::Radio => 4,
+        Kind::Station => 5,
     }
 }
 
@@ -1334,7 +1397,7 @@ fn pressed(
     move |_, window, cx| {
         me.update(cx, |this, cx| {
             hit.enter(&this.playback, cx);
-            if matches!(hit, Hit::Song(_) | Hit::Station(_)) {
+            if matches!(hit, Hit::Song(_) | Hit::Radio(_) | Hit::Station(_)) {
                 this.leave_field(window, cx);
             }
         })
@@ -1412,6 +1475,7 @@ fn cover(hit: &Hit) -> Option<String> {
         Hit::Artist(artist) => artist.cover.clone(),
         Hit::Album(album) => album.cover.clone(),
         Hit::Playlist(list) => list.cover.clone(),
+        Hit::Radio(station) => station.artwork().map(str::to_owned),
         Hit::Station(station) => station.cover.clone(),
     }
 }
@@ -1419,6 +1483,69 @@ fn cover(hit: &Hit) -> Option<String> {
 impl Focusable for SearchView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl SearchView {
+    /// Opens a result's context menu in the host of the search field.
+    fn hit_menu(&self, cx: &Context<Self>) -> Option<Popup> {
+        self.context_menu.as_ref().map(|(target, position)| {
+            let menu = match target {
+                HitMenu::Song(track) => self.track_menu.for_track(track, cx),
+                HitMenu::Album(hit) => Item::Album(album_of(hit, cx)).menu(
+                    &self.track_menu,
+                    self.playback.clone(),
+                    false,
+                    cx,
+                ),
+                HitMenu::Playlist(hit) => Item::Playlist(playlist_of(hit, cx)).menu(
+                    &self.track_menu,
+                    self.playback.clone(),
+                    false,
+                    cx,
+                ),
+                HitMenu::Artist(hit) => Item::Artist(artist_of(hit, cx)).menu(
+                    &self.track_menu,
+                    self.playback.clone(),
+                    false,
+                    cx,
+                ),
+                HitMenu::Radio(listed) => station_menu(listed, cx),
+                HitMenu::Station(station) => Item::Station(station.as_ref().clone()).menu(
+                    &self.track_menu,
+                    self.playback.clone(),
+                    false,
+                    cx,
+                ),
+            };
+
+            Popup::new(*position, menu).on_close(cx.listener(|this, _, window, cx| {
+                this.context_menu = None;
+                // The menu hands the keyboard back to the field before the press that closed it
+                // is done, and the panel stays only if the field still holds it after.
+                cx.defer_in(window, |this, window, cx| {
+                    if !this.typing(window, cx) {
+                        this.close_panel(cx);
+                    }
+                });
+                cx.notify();
+            }))
+        })
+    }
+
+    /// Gives the title and page search fields the same keyboard actions.
+    fn search_actions(&self, cx: &Context<Self>) -> gpui::Div {
+        div()
+            .key_context(SEARCH_CONTEXT)
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::select_previous))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::activate_hit))
+            .on_action(cx.listener(Self::queue_hit))
+            .on_action(cx.listener(Self::deselect_hit))
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::dismiss))
     }
 }
 
@@ -1433,44 +1560,9 @@ impl Render for SearchView {
             false => Pixels::ZERO,
         };
         let asked = !self.search.read(cx).query().trim().is_empty();
-        let context_menu = self.context_menu.clone().map(|(target, position)| {
-            let menu = match target {
-                HitMenu::Song(track) => self.track_menu.for_track(&track, cx),
-                HitMenu::Album(hit) => Item::Album(album_of(&hit, cx)).menu(
-                    &self.track_menu,
-                    self.playback.clone(),
-                    false,
-                    cx,
-                ),
-                HitMenu::Playlist(hit) => Item::Playlist(playlist_of(&hit, cx)).menu(
-                    &self.track_menu,
-                    self.playback.clone(),
-                    false,
-                    cx,
-                ),
-                HitMenu::Artist(hit) => Item::Artist(artist_of(&hit, cx)).menu(
-                    &self.track_menu,
-                    self.playback.clone(),
-                    false,
-                    cx,
-                ),
-                HitMenu::Station(listed) => station_menu(&listed, cx),
-            };
-
-            Popup::new(position, menu).on_close(cx.listener(|this, _, window, cx| {
-                this.context_menu = None;
-                // The menu hands the keyboard back to the field before the press that closed it
-                // is done, and the panel stays only if the field still holds it after.
-                cx.defer_in(window, |this, window, cx| {
-                    if !this.typing(window, cx) {
-                        this.close_panel(cx);
-                    }
-                });
-                cx.notify();
-            }))
-        });
-
         let gutter = Chrome::sides(pad + inset, window, cx);
+        let settings = Sonora::global(cx).settings.read(cx);
+        let in_title_bar = search_in_bar(settings);
         let results = match self.failure(asked, gutter, cx) {
             Some(failure) => failure,
             None => match (asked, stacked) {
@@ -1490,24 +1582,17 @@ impl Render for SearchView {
             },
         };
 
-        div()
+        self.search_actions(cx)
             .flex()
             .flex_col()
             .size_full()
             .gap_6()
             .pt(pad)
-            .key_context(SEARCH_CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::select_next))
-            .on_action(cx.listener(Self::select_previous))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::activate_hit))
-            .on_action(cx.listener(Self::queue_hit))
-            .on_action(cx.listener(Self::deselect_hit))
-            .on_action(cx.listener(Self::submit))
-            .on_action(cx.listener(Self::dismiss))
-            .child(self.field(gutter, window, cx))
+            .when(!in_title_bar, |this| {
+                this.child(self.field(Some(gutter), window, cx))
+                    .children(self.hit_menu(cx))
+            })
             .when(!stacked, |this| {
                 this.children(
                     self.best(cx)
@@ -1515,6 +1600,18 @@ impl Render for SearchView {
                 )
             })
             .child(results)
-            .when_some(context_menu, |this, menu| this.child(menu))
     }
+}
+
+/// Whether a bar holds Search where it draws as the search field, which then leaves the page.
+fn search_in_bar(settings: &AppSettings) -> bool {
+    let held = settings.panels();
+    Slot::ALL.into_iter().any(|slot| {
+        held.slot(slot).contains(&state::Item::Search)
+            && panels::look(state::Item::Search, slot) != Look::Button
+    })
+}
+
+fn on_search_page(cx: &App) -> bool {
+    router::trail(cx).read(cx).current() == Destination::Search
 }

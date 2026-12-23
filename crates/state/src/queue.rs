@@ -3,15 +3,16 @@ use std::ops::Deref;
 use std::rc::{Rc, Weak};
 
 use gpui::{App, Context, Entity};
+use logic::origin::{Origin, Whence};
 use logic::queue::{Order, Removed};
-use music::connect::QueuedTrack;
+use music::connect::{QueuedTrack, Shuffle};
 use music::{Track, TrackId};
 
-use crate::{AppSettings, Origin, Outcome, Session, SessionEvent, Toast, Toasts};
+use crate::{AppSettings, Outcome, Session, SessionEvent, Toast, Toasts};
 
 mod view;
+pub(crate) use logic::queue::Reach;
 pub use logic::queue::{QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, Stub};
-pub(crate) use logic::queue::{Reach, gap_target};
 pub use view::{QueueView, RemoteQueuePick};
 
 /// A queue as it is saved for the next launch.
@@ -120,13 +121,39 @@ impl Queue {
             .update(cx, |settings, cx| settings.set_resume(resume, cx));
     }
 
+    /// Turns shuffle on or off. A queue that already shuffles keeps the way it does.
     pub fn set_shuffle(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.order.shuffle() == on {
+        if self.order.shuffle() != on {
+            self.set_shuffle_mode(on.into(), cx);
+        }
+    }
+
+    /// Switches how the queue shuffles and remembers it for the next launch.
+    pub fn set_shuffle_mode(&mut self, mode: Shuffle, cx: &mut Context<Self>) {
+        if self.order.shuffle_mode() == mode {
             return;
         }
         self.settings
-            .update(cx, |settings, cx| settings.set_shuffle(on, cx));
-        self.edit(cx, |order| order.set_shuffle(on));
+            .update(cx, |settings, cx| settings.set_shuffle(mode, cx));
+        self.edit(cx, |order| order.set_shuffle_mode(mode));
+    }
+
+    /// The collection smart shuffle can mix recommendations into, or `None` when the queue plays
+    /// anything but a playlist or the saved songs, or its provider has nothing to recommend from.
+    pub fn smart_origin(&self, cx: &App) -> Option<&Origin> {
+        self.order
+            .context_origin()
+            .filter(|origin| matches!(origin.whence, Whence::Playlist | Whence::Saved))
+            .filter(|origin| {
+                let session = self.session.read(cx);
+                logic::smart::offered(session.features_of(origin.shelf()))
+            })
+    }
+
+    /// Notes the provider's station playback keeps this queue going from, or that it has none, so
+    /// the saved queue brings it back on the next launch.
+    pub(crate) fn follow(&mut self, origin: Option<Origin>, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.follow(origin));
     }
 
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
@@ -144,6 +171,11 @@ impl Queue {
     /// has played through it.
     pub fn extend_similar(&mut self, tracks: Vec<Track>, origin: Origin, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.extend_similar(tracks, origin));
+    }
+
+    /// Mixes `tracks` into what is ahead as smart shuffle's recommendations from `origin`.
+    pub(crate) fn recommend(&mut self, tracks: Vec<Track>, origin: Origin, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.recommend(tracks, origin));
     }
 
     pub fn clear_similar(&mut self, cx: &mut Context<Self>) {
@@ -250,6 +282,17 @@ impl Queue {
     /// of the queue, so the next radio refill keeps it.
     pub fn move_upcoming_to_gap(&mut self, from: usize, gap: usize, cx: &mut Context<Self>) {
         self.edit(cx, |order| order.move_upcoming_to_gap(from, gap));
+    }
+
+    /// Moves the songs at `rows` together to `gap`, keeping their order, for a drag that
+    /// picked several rows.
+    pub fn move_upcoming_to_gap_many(
+        &mut self,
+        rows: &[usize],
+        gap: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(cx, |order| order.move_upcoming_to_gap_many(rows, gap));
     }
 
     /// Removes a played or upcoming song or suggestion, retaining its position for Undo.

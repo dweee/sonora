@@ -405,7 +405,8 @@ fn scaled(
     }
 }
 
-fn bgra(image: &mut RgbaImage) {
+/// Swaps a decoded image from RGBA to the BGRA the renderer draws from.
+pub(crate) fn bgra(image: &mut RgbaImage) {
     for pixel in image.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -1388,7 +1389,13 @@ impl Artwork {
 
     /// The corner radius a cover takes when it is given none.
     pub fn rounding(cx: &App) -> Pixels {
-        cx.theme().radius.min(ROUNDED)
+        Self::rounding_for(cx.theme())
+    }
+
+    /// `rounding` under `theme`: the theme's radius, held down so a small cover never rounds
+    /// into a circle.
+    pub fn rounding_for(theme: &crate::Theme) -> Pixels {
+        theme.radius.min(ROUNDED)
     }
 
     pub fn corner_radius(mut self, radius: Pixels) -> Self {

@@ -462,7 +462,6 @@ settings-provider-status-account = { $status } · { $account }
 settings-profile-account = { $provider } · { $account }
 settings-sign-out = Keluar
 settings-lastfm = Last.fm
-settings-lastfm-detail = Sejak 1 Desember 2026, Last.fm hanya menerima akun Last.fm Pro.
 settings-librefm = Libre.fm
 settings-listenbrainz = ListenBrainz
 settings-listenbrainz-detail = Tempel token pengguna dari halaman pengaturan ListenBrainz Anda. Biarkan alamat server kosong kecuali Anda menjalankan ListenBrainz sendiri atau alat seperti multi-scrobbler.
@@ -476,7 +475,6 @@ settings-scrobble-on = Terhubung
 settings-scrobble-waiting = Menunggu peramban Anda…
 settings-scrobble-as = Scrobble sebagai { $name }
 settings-scrobble-failed = Tidak dapat terhubung
-settings-scrobble-key-refused = Kunci ditolak, perlu Last.fm Pro
 settings-scrobble-connect = Hubungkan
 settings-scrobble-disconnect = Putuskan
 settings-scrobble-title = Hubungkan { $service }
@@ -621,3 +619,31 @@ settings-discord-cover-official = Gunakan server sampul resmi
 settings-discord-cover-server-hint = https://covers.example.com
 settings-provider-plan-refused = Sedang digunakan · Memerlukan paket berbayar
 settings-ai = Pelajari cara kami menggunakan AI dalam pengembangan
+
+keybind-open-home = Buka Beranda
+
+keybind-open-history = Buka Baru Diputar
+
+keybind-open-songs = Buka Lagu
+
+keybind-open-albums = Buka Album
+
+keybind-open-artists = Buka Artis
+
+keybind-open-playlists = Buka Daftar Putar
+
+keybind-open-radio = Buka Radio
+
+keybind-toggle-sidebar = Tampilkan atau sembunyikan bilah sisi
+
+settings-background-image = Gambar latar
+
+settings-background-image-detail = Tampilkan gambar atau GIF di balik seluruh aplikasi. Opasitas mengatur seberapa jelas tampilannya
+
+settings-background-image-choose = Pilih gambar
+
+settings-background-image-change = Ubah
+
+settings-background-image-remove = Hapus gambar latar
+
+settings-lyrics-provider-unison = Unison

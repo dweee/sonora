@@ -24,7 +24,7 @@ use ui::{
 
 use crate::chrome::{
     Busy, JamCode, JamInvite, JamJoin, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar,
-    TitleBarEvent, TitleBarOptions, ToastStack, Toolbar, Tooled,
+    TitleBarEvent, TitleBarOptions, ToastStack, Toolbar, Tooled, Wallpaper,
 };
 use crate::screens::customize::{self, CustomizeView};
 use crate::screens::radio::RadioView;
@@ -56,6 +56,9 @@ use crate::{
 const SHELL_ZOOM: f32 = 0.03;
 /// How close the opening zoom comes to its end before it counts as landed.
 const SHELL_ZOOM_REST: f32 = 1e-3;
+/// The most a fading layer shows of itself. It still lands every pixel whole yet keeps the layer
+/// a backdrop root, which a layer at full opacity is not.
+const NEARLY_WHOLE: f32 = 0.9999;
 /// The paint layer toasts take. Dialogs paint at 0 and menus at 1, so a toast shows over an
 /// open dialog and a menu opened after it still shows over the toast.
 const TOAST_LAYER: usize = 1;
@@ -233,14 +236,17 @@ pub struct Root {
     screens: Screens,
     adaptive: Entity<Adaptive>,
     background: Option<gpui::WindowBackgroundAppearance>,
+    /// The image laid behind the window, when the settings name one.
+    pub(crate) wallpaper: Wallpaper,
     /// The font the window is set in and the name it was built from, rebuilt only when the
     /// chosen font changes since the root renders every frame anything below it animates.
     font: Option<(String, Font)>,
     #[cfg(target_os = "windows")]
     rounded: Option<ui::Rounding>,
-    /// The corners and traffic-light position last handed to AppKit.
+    /// The corners and traffic-light position last handed to AppKit, with the zoom gpui scaled
+    /// that position by.
     #[cfg(target_os = "macos")]
-    framed: Option<(ui::Rounding, gpui::Point<gpui::Pixels>)>,
+    framed: Option<(ui::Rounding, gpui::Point<gpui::Pixels>, f32)>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     decorations: gpui::WindowDecorations,
 }
@@ -360,7 +366,7 @@ impl Root {
         let fullscreen = cx.new(|cx| FullscreenView::new(playback.clone(), queue.clone(), cx));
         let ambient = cx.new(Ambient::new);
 
-        let title_bar = cx.new(TitleBar::new);
+        let title_bar = cx.new(|cx| TitleBar::new(search.clone(), cx));
         cx.subscribe(&title_bar, |this, _, event, cx| match event {
             TitleBarEvent::ToggleSidebarRight => this
                 .shells
@@ -492,6 +498,7 @@ impl Root {
             overlays: Overlays::default(),
             toasts: cx.new(ToastStack::new),
             background: None,
+            wallpaper: Wallpaper::default(),
             font: None,
             #[cfg(target_os = "windows")]
             rounded: None,
@@ -769,9 +776,6 @@ impl Root {
                 if let Some(artist) = self.screens.artist.clone() {
                     artist.update(cx, |view, cx| view.escape(cx));
                 }
-            }
-            Destination::Song(_) => {
-                self.screens.song.update(cx, |view, cx| view.escape(cx));
             }
             Destination::Customize => customize::done(cx),
             _ => {}
@@ -1317,7 +1321,7 @@ const SCRIPTS: [&str; 20] = [
     "Segoe UI Emoji",
 ];
 
-fn ui_font(chosen: &str, persian: bool) -> Font {
+pub(crate) fn ui_font(chosen: &str, persian: bool) -> Font {
     match chosen == SYSTEM_FONT {
         true => Font {
             fallbacks: Some(scripts(false).clone()),
@@ -1451,7 +1455,12 @@ impl Render for Root {
 
         let theme = *cx.theme();
         window.set_rem_size(theme.font_size);
-        let appearance = ui::backdrop(theme.blur_window, theme.transparent);
+        window.set_zoom(Sonora::global(cx).settings.read(cx).interface_scale(), cx);
+        // An image behind the window covers it whole, so the desktop never shows through and
+        // the window is opaque to it however thin its fills are.
+        let backed = self.wallpaper.follow(window, cx);
+        ui::Backed::set(backed, cx);
+        let appearance = ui::backdrop(theme.blur_window, theme.transparent && !backed);
         if self.background != Some(appearance) {
             self.background = Some(appearance);
             window.set_background_appearance(appearance);
@@ -1492,7 +1501,9 @@ impl Render for Root {
                     crate::chrome::traffic_lights(
                         settings,
                         ui::snapped(theme.metrics.title_bar, window),
+                        window.zoom(),
                     ),
+                    window.zoom(),
                 );
                 if self.framed != Some(framed) {
                     self.framed = Some(framed);
@@ -1543,7 +1554,9 @@ impl Render for Root {
         // page colour under them would stack a second alpha beneath both.
         let grounded = dissolving && !show_sign_in && matches!(self.view, RootView::Workspace);
         // Opening fullscreen fades the player in while it zooms up from a little smaller. The zoom
-        // lets go as soon as what is left of it is under half a pixel.
+        // lets go as soon as what is left of it is under half a pixel. The player fades as one
+        // layer, so the visualizer's band blurs only the player and arrives with it at full
+        // strength rather than frosting the workspace under the fade.
         let zooming = self.fullscreen_hidden(window, cx);
         let left = self.fullscreen_left(window, cx);
         let away = (zooming > 0. || left.is_some_and(|left| left > 0.))
@@ -1571,8 +1584,11 @@ impl Render for Root {
         let viewport = window.viewport_size();
         let reach = f32::from(viewport.width.max(viewport.height));
         // Below `Room::Wide` the player keeps its controls where the player bar has them, so it
-        // only fades in, since a zoom would slide them off the bar's under the fade.
-        let grows = ui::Room::of(viewport.width).fits(ui::Room::Wide);
+        // only fades in, since a zoom would slide them off the bar's under the fade. A see-through
+        // window only fades it in too. The zoom is a layer, and a backdrop blurred into a layer
+        // already holds the window's alpha, which the layer then lays over the window once more,
+        // so the visualizer's band would stand darker until the zoom let go and then jump.
+        let grows = ui::Room::of(viewport.width).fits(ui::Room::Wide) && !dissolving;
         // How many pixels the zoom still takes off the window's longer side. It lets go once
         // that is under one, half a pixel at each edge.
         let spread = zooming * SHELL_ZOOM * reach;
@@ -1670,7 +1686,9 @@ impl Render for Root {
                     .when(hidden > 0. && dissolving, |this| {
                         this.opacity(stacked(hidden, parted.background.a))
                     })
-                    .when(zooming > 0., |this| this.opacity(1. - zooming).occlude())
+                    .when(zooming > 0., |this| {
+                        this.layer_opacity(1. - zooming).occlude()
+                    })
                     .when_some(zoom, |this, zoom| this.layer_scale(zoom))
                     .child(shell),
             )
@@ -1688,7 +1706,10 @@ impl Render for Root {
                         .opacity(hidden),
                 )
             })
-            // The fullscreen player fades out over the workspace it gives way to.
+            // The fullscreen player fades out over the workspace it gives way to, as one layer
+            // that keeps the visualizer's band blurring at full strength until it is gone. The
+            // layer stays just short of whole from its first frame, so the band never blurs the
+            // workspace under it.
             // Its cover draws above the fade and flies down onto the player bar's. Over a
             // see-through workspace it fades out with that workspace's entrance instead.
             .when_some(left, |this, left| {
@@ -1699,10 +1720,13 @@ impl Render for Root {
                         .right_0()
                         .bottom_0()
                         .top(-bar)
-                        .opacity(match grounded {
-                            true => hidden,
-                            false => left * left,
-                        })
+                        .layer_opacity(
+                            match grounded {
+                                true => hidden,
+                                false => left * left,
+                            }
+                            .min(NEARLY_WHOLE),
+                        )
                         .child(parting(
                             &parted,
                             bar,
@@ -1734,6 +1758,9 @@ impl Render for Root {
             .children(self.overlays.mount(&self.theme_invite, window, cx))
             .children(self.overlays.mount(&self.powerbar, window, cx));
 
+        // Whether the page colour goes down under everything. The ambient field, the ground
+        // fading in under an opening player and a see-through workspace each bring their own.
+        let paged = !ambient && !opening && !grounded;
         let root = div()
             .relative()
             .flex()
@@ -1747,9 +1774,7 @@ impl Render for Root {
             .when_some(radius, |this, radius| {
                 this.rounded(radius).overflow_hidden()
             })
-            .when(!ambient && !opening && !grounded, |this| {
-                this.bg(theme.background)
-            })
+            .when(paged && !backed, |this| this.bg(theme.background))
             .text_color(theme.foreground)
             .capture_any_mouse_down(|_, window, cx| {
                 if ui::MiddleScroll::cancel(cx) {
@@ -1786,7 +1811,7 @@ impl Render for Root {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 |_, _, cx| forward(cx),
             )
-            // A toggle pressed twice in a row would open and close its screen mid-animation.
+            // A held toggle key would open and close its screen on every repeat.
             .throttle_toggles()
             .on_action(cx.listener(|_, _: &NavigateBack, _, cx| back(cx)))
             .on_action(cx.listener(|_, _: &NavigateForward, _, cx| forward(cx)))
@@ -1829,6 +1854,13 @@ impl Render for Root {
             .on_action(
                 cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
             )
+            // The background image lies under all of it and takes the page colour over itself.
+            .when(backed, |this| {
+                this.child(
+                    self.wallpaper
+                        .layer(radius, paged.then_some(theme.background), cx),
+                )
+            })
             .on_action(
                 cx.listener(|this, _: &ToggleComments, _, cx| {
                     this.show_side(SideTab::Comments, cx)
