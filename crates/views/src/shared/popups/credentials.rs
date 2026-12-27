@@ -351,7 +351,8 @@ impl RenderOnce for CredentialsPrompt {
                     .when(jellyfin && !editing, |this| {
                         this.child(
                             Button::new("quick-connect")
-                                .outline()
+                                .secondary()
+                                .quiet()
                                 .large()
                                 .w_full()
                                 .label(t!("login-quick-connect"))

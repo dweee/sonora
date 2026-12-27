@@ -10,18 +10,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - Sign in to Qobuz to search and play its catalog in hi-res.
+- Lyrics follow the seek bar while you drag it.
+- Pick Fluid or Classic for the seek and volume bars.
+- Create smart playlists, folders and imports from the New playlist button.
+- Long titles fade out and scroll instead of ending in dots.
 - Home has a row of stations and smart playlists.
-- Recents lists what you played in other apps on a Subsonic server.
+- Recents lists what you played in other apps on Deezer and Subsonic servers.
+- Songs you play on Deezer show in your Deezer history.
+- Account profiles with music, links and a follow button where the service has them.
+- See who follows an account and whom it follows.
+
+### Changed
+
+- A new look with round buttons, smooth corners and larger covers.
+- Search shows the best match, then songs, artists, albums and playlists.
+- Genres have colored cards of their own.
+- Shelves have page dots, and quick picks scroll sideways.
+- Page headers blend into the page as you scroll.
 
 ### Fixed
 
-- What others share stays off your network behind a proxy and after restarts.
+- Animations no longer jump by whole pixels on fast displays.
 - Player controls respond in Spotify Jams that Soloist plays.
 - Spotify recovers in seconds after your network drops, Jam links included.
 - Songs and covers no longer go missing as you scroll a page you just opened.
+- A broken or oversized cover, avatar or lyrics sheet no longer closes Sonora.
 - The page no longer jumps for a moment as Now playing opens.
+- Lyrics match the exact recording, so fewer songs show none or the wrong ones.
+- Local MP3 files no longer end early or restart when you seek.
 
-## [0.55.2] - 2026-12-26
+## [0.55.2] - 2026-12-27
 
 ### Added
 
@@ -52,6 +70,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - What others share can no longer reach your local network or files.
+- What others share stays off your network behind a proxy and after restarts.
 - Importing a playlist on Windows no longer contacts network shares it names, unless your music is there.
 - Apple Music songs that stopped playing after an earlier play work again.
 - Clearing the queue stops its radio or station from refilling.

@@ -4,12 +4,14 @@ use std::rc::Rc;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Entity, FontStyle, HighlightStyle, Pixels, SharedString, StyledText, Window,
-    div, px,
+    App, ClickEvent, Div, Entity, FontStyle, HighlightStyle, Pixels, SharedString, StyledText,
+    Window, div, px,
 };
 use i18n::t;
 use router::{Destination, navigate};
-use ui::{ActiveTheme as _, Artwork, Button, Glowing as _, Label, Modal, Scrollbar, Scroller};
+use ui::{
+    ActiveTheme as _, Artwork, Button, Glowing as _, Label, Modal, Scrollbar, Scroller, Smooth as _,
+};
 
 use crate::shared::effects;
 
@@ -81,7 +83,7 @@ impl RenderOnce for AboutArtist {
             .items_center()
             .gap_5()
             .p_5()
-            .rounded(theme.radius)
+            .smooth(theme.radius)
             .border_1()
             .border_color(theme.border)
             .when_some(self.on_open, |this, open| {
@@ -140,7 +142,7 @@ pub(crate) fn about_modal(
                             div()
                                 .invisible()
                                 .when(overflows, |this| this.pb(tail))
-                                .child(bio_text(&biography)),
+                                .child(prose(&biography)),
                         )
                         .child(
                             div()
@@ -155,7 +157,7 @@ pub(crate) fn about_modal(
                                         .when(overflows && effects(), |this| {
                                             this.fade_edges(px(0.), FADE)
                                         })
-                                        .child(bio_text(&biography)),
+                                        .child(prose(&biography)),
                                 ),
                         ),
                 )
@@ -173,7 +175,7 @@ pub(crate) fn about_modal(
             modal.action(
                 Button::new("artist-about-open")
                     .label(t!("artist-about-open"))
-                    .outline()
+                    .secondary()
                     .on_click(move |_, _, cx| {
                         navigate(Destination::Artist(artist.clone()), cx);
                     }),
@@ -220,9 +222,32 @@ fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
     (SharedString::from(plain), italics)
 }
 
-/// A biography with its `<i>` titles drawn slanted, in the style around it.
-fn bio_text(biography: &str) -> StyledText {
-    let (plain, italics) = rich(biography);
+/// A biography laid out as its paragraphs, with room between them.
+fn prose(biography: &str) -> Div {
+    div().flex().flex_col().gap_3().children(
+        paragraphs(biography)
+            .iter()
+            .map(|paragraph| div().child(bio_text(paragraph))),
+    )
+}
+
+/// The paragraphs of a biography. Blank lines divide it where it has any, and the single line
+/// breaks between them stay inside a paragraph. Without blank lines every line is a paragraph.
+fn paragraphs(biography: &str) -> Vec<String> {
+    let lines: Vec<&str> = biography.trim().lines().map(str::trim).collect();
+    if !lines.contains(&"") {
+        return lines.into_iter().map(str::to_owned).collect();
+    }
+    lines
+        .split(|line| line.is_empty())
+        .filter(|block| !block.is_empty())
+        .map(|block| block.join("\n"))
+        .collect()
+}
+
+/// One paragraph of a biography with its `<i>` titles drawn slanted, in the style around it.
+fn bio_text(paragraph: &str) -> StyledText {
+    let (plain, italics) = rich(paragraph);
     StyledText::new(plain).with_highlights(italics.into_iter().map(|range| {
         (
             range,
@@ -232,4 +257,22 @@ fn bio_text(biography: &str) -> StyledText {
             },
         )
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paragraphs;
+
+    #[test]
+    fn every_line_is_a_paragraph_without_blank_lines() {
+        assert_eq!(paragraphs("One.\r\nTwo.\n"), ["One.", "Two."]);
+    }
+
+    #[test]
+    fn blank_lines_divide_paragraphs_and_keep_the_breaks_inside() {
+        assert_eq!(
+            paragraphs("One.\n \n\nBooking:\nme@example.com"),
+            ["One.", "Booking:\nme@example.com"]
+        );
+    }
 }
