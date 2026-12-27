@@ -55,6 +55,8 @@ pub(crate) fn profile(user: &Value) -> Option<UserProfile> {
         .unwrap_or_else(|| id.clone());
     Some(UserProfile {
         id,
+        // Qobuz has no account page to open.
+        page: None,
         display_name,
         avatar: text(&user["avatar"]).filter(|url| url.starts_with("https://")),
     })
