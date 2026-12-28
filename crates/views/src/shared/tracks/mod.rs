@@ -4,7 +4,7 @@ mod sort;
 
 use i18n::t;
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::hash::{BuildHasher as _, DefaultHasher, Hash as _, Hasher as _, RandomState};
 use std::rc::Rc;
 use ui::{ActiveTheme as _, Filter, FilterChange, FlagAxis, RangeAxis, Unit};
@@ -22,7 +22,7 @@ use gpui::{
     AnyElement, App, Context, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, Styled as _, WeakEntity, div,
 };
-use music::{Album, Arrival, ArtistRef, Track, TrackId};
+use music::{Album, Arrival, ArtistRef, ItemId, Track, TrackId};
 use router::Destination;
 use state::{
     Detail, History, Library, LibraryPart, Network, Origin, Playback, Progress, Reorder, Shelf,
@@ -316,6 +316,15 @@ pub(crate) struct TrackSource {
     spread: RefCell<Option<Spread>>,
     /// The first row the playing track sits on, kept for the rows and the track it was found for.
     playing: RefCell<Option<(Stamp, TrackId, Option<usize>)>>,
+    /// Whether this album's tracks stand under headings and whether it spans more than one disc,
+    /// kept for the rows it was checked against.
+    headed: RefCell<Option<(Stamp, Option<bool>)>>,
+    /// Track ids that appear more than once in the current list, kept for drag-origin checks so
+    /// multi-row drags do not rescan the whole playlist per track.
+    duplicates: RefCell<Option<(Stamp, HashSet<Option<TrackId>>)>>,
+    /// Cached lowercased artist credits of the album or artist page this table sits on, so row
+    /// rendering compares case-insensitively without per-row allocations.
+    page_artists: RefCell<Option<PageArtists>>,
     /// Keys the Random sort, so the shuffle holds still until the page is opened again or
     /// refreshed.
     seed: RandomState,
@@ -324,6 +333,17 @@ pub(crate) struct TrackSource {
 struct Spread {
     stamp: usize,
     extent: Option<(f32, f32)>,
+}
+
+/// Cached lowercased artist credits of the album or artist page owning this table.
+struct PageArtists {
+    album: Option<ItemId>,
+    raw_joined: Option<String>,
+    raw_refs: usize,
+    /// Distinct lowercased artist names of the page.
+    names: Vec<String>,
+    /// Lowercased joined artist string, used when refs are empty.
+    joined: Option<String>,
 }
 
 /// What tells one list of rows from another without reading them all: how many there are,
@@ -408,6 +428,9 @@ impl TrackSource {
             sieve: TrackSieve::default(),
             spread: RefCell::new(None),
             playing: RefCell::new(None),
+            headed: RefCell::new(None),
+            duplicates: RefCell::new(None),
+            page_artists: RefCell::new(None),
             seed: RandomState::new(),
         }
     }
@@ -458,9 +481,29 @@ impl TrackSource {
     /// Undo would bring back one.
     fn origin_tag(&self, track: &Track, tracks: Joined<'_, Track>, cx: &App) -> Option<DragOrigin> {
         let origin = self.whence(cx)?;
-        let once = origin.whence != state::Whence::Playlist
-            || tracks.iter().filter(|other| other.id == track.id).count() == 1;
+        let once =
+            origin.whence != state::Whence::Playlist || !self.has_duplicate_id(&track.id, tracks);
         once.then(|| origin_tag(&origin)).flatten()
+    }
+
+    /// Whether `id` appears more than once in `tracks`, cached per list stamp.
+    fn has_duplicate_id(&self, id: &Option<TrackId>, tracks: Joined<'_, Track>) -> bool {
+        let stamp = Stamp::of(tracks);
+        if let Some((seen, duplicates)) = self.duplicates.borrow().as_ref()
+            && *seen == stamp
+        {
+            return duplicates.contains(id);
+        }
+        let mut seen = HashSet::with_capacity(tracks.len());
+        let mut duplicates = HashSet::new();
+        for other in tracks {
+            if !seen.insert(&other.id) {
+                duplicates.insert(other.id.clone());
+            }
+        }
+        let duplicate = duplicates.contains(id);
+        *self.duplicates.borrow_mut() = Some((stamp, duplicates));
+        duplicate
     }
 
     pub(crate) fn table(mut self, table: WeakEntity<TableState<TrackSource>>) -> Self {
@@ -563,10 +606,25 @@ impl TrackSource {
     fn headed(&self, cx: &App) -> Option<bool> {
         self.album.as_ref()?.read(cx).id()?;
         let tracks = self.provider.tracks(cx);
+        let stamp = Stamp::of(tracks);
+        if let Some((seen, answer)) = *self.headed.borrow()
+            && seen == stamp
+        {
+            return answer;
+        }
         let first = tracks.first().map(disc);
-        let discs = tracks.iter().any(|track| Some(disc(track)) != first);
-        let works = tracks.iter().any(|track| track.meta.work.is_some());
-        (discs || works).then_some(discs)
+        let mut discs = false;
+        let mut works = false;
+        for track in tracks {
+            if Some(disc(track)) != first {
+                discs = true;
+                break;
+            }
+            works |= track.meta.work.is_some();
+        }
+        let answer = (discs || works).then_some(discs);
+        *self.headed.borrow_mut() = Some((stamp, answer));
+        answer
     }
 
     /// The label a row rests at, or `None` to let the cell count the rows.
@@ -803,24 +861,72 @@ impl TrackSource {
     /// Whether a track credits exactly the artists its page is about, an album's own artists or the
     /// artist whose page lists it, so naming them on its row would only repeat the page.
     fn credits_page_artists(&self, track: &Track, cx: &App) -> bool {
-        let page = match (&self.album, &self.artist) {
-            (Some(album), _) => album
-                .read(cx)
-                .header()
-                .map(|header| (lowered(&header.artist_refs), header.artist.clone())),
-            (None, Some(named)) => {
-                named(cx).map(|name| (BTreeSet::from([name.to_lowercase()]), Some(name)))
-            }
-            (None, None) => None,
-        };
-        let Some((names, joined)) = page else {
+        if !self.refresh_page_artists(cx) {
+            return false;
+        }
+        let cache = self.page_artists.borrow();
+        let Some(page) = cache.as_ref() else {
             return false;
         };
-        match names.is_empty() || track.artist_refs.is_empty() {
-            true => {
-                joined.is_some_and(|joined| joined.to_lowercase() == track.artists.to_lowercase())
+        match page.names.is_empty() || track.artist_refs.is_empty() {
+            true => page
+                .joined
+                .as_deref()
+                .is_some_and(|joined| eq_lowercase(joined, &track.artists)),
+            false => credits_match(&page.names, &track.artist_refs),
+        }
+    }
+
+    /// Ensures [`Self::page_artists`] matches the current album or artist page, rebuilding only
+    /// when the page changes. Returns false when this table has no page artist credit.
+    fn refresh_page_artists(&self, cx: &App) -> bool {
+        match (&self.album, &self.artist) {
+            (Some(album), _) => {
+                let album = album.read(cx);
+                let Some(header) = album.header() else {
+                    *self.page_artists.borrow_mut() = None;
+                    return false;
+                };
+                let id = album.id();
+                let fresh = self.page_artists.borrow().as_ref().is_some_and(|cached| {
+                    cached.album.as_ref() == id
+                        && cached.raw_joined == header.artist
+                        && cached.raw_refs == header.artist_refs.len()
+                });
+                if !fresh {
+                    let names = distinct_lowered(&header.artist_refs);
+                    let joined = header.artist.as_deref().map(str::to_lowercase);
+                    *self.page_artists.borrow_mut() = Some(PageArtists {
+                        album: id.cloned(),
+                        raw_joined: header.artist.clone(),
+                        raw_refs: header.artist_refs.len(),
+                        names,
+                        joined,
+                    });
+                }
+                true
             }
-            false => names == lowered(&track.artist_refs),
+            (None, Some(named)) => {
+                let Some(name) = named(cx) else {
+                    *self.page_artists.borrow_mut() = None;
+                    return false;
+                };
+                let fresh = self.page_artists.borrow().as_ref().is_some_and(|cached| {
+                    cached.album.is_none() && cached.raw_joined.as_deref() == Some(name.as_str())
+                });
+                if !fresh {
+                    let lowered = name.to_lowercase();
+                    *self.page_artists.borrow_mut() = Some(PageArtists {
+                        album: None,
+                        raw_joined: Some(name),
+                        raw_refs: 1,
+                        names: vec![lowered.clone()],
+                        joined: Some(lowered),
+                    });
+                }
+                true
+            }
+            (None, None) => false,
         }
     }
 
@@ -1374,12 +1480,82 @@ pub(crate) fn follow_downloads<T: 'static>(cx: &mut Context<T>) {
     cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
 }
 
-/// The lowercased names of a credit, to compare credits regardless of capitalisation and order.
-fn lowered(artists: &[ArtistRef]) -> BTreeSet<String> {
-    artists
-        .iter()
-        .map(|artist| artist.name.to_lowercase())
-        .collect()
+/// The distinct lowercased names of a credit, built once per page.
+fn distinct_lowered(artists: &[ArtistRef]) -> Vec<String> {
+    let mut names = Vec::with_capacity(artists.len());
+    for artist in artists {
+        let lowered = artist.name.to_lowercase();
+        if !names.contains(&lowered) {
+            names.push(lowered);
+        }
+    }
+    names
+}
+
+/// Whether `raw` lowercased equals the already-lowercased string `lowered`, without allocating.
+fn eq_lowercase(lowered: &str, raw: &str) -> bool {
+    lowered.chars().eq(raw.chars().flat_map(char::to_lowercase))
+}
+
+/// Whether `artists` names the exact same set of artists as the distinct lowercased `page`
+/// credits, regardless of capitalisation, order or duplicates, without allocating on the common
+/// path.
+fn credits_match(page: &[String], artists: &[ArtistRef]) -> bool {
+    if page.len() <= u64::BITS as usize {
+        let mut matched = 0u64;
+        for artist in artists {
+            let Some(index) = page
+                .iter()
+                .position(|name| eq_lowercase(name, &artist.name))
+            else {
+                return false;
+            };
+            matched |= 1u64 << index;
+        }
+        return matched.count_ones() as usize == page.len();
+    }
+    let mut matched = vec![false; page.len()];
+    for artist in artists {
+        let Some(index) = page
+            .iter()
+            .position(|name| eq_lowercase(name, &artist.name))
+        else {
+            return false;
+        };
+        matched[index] = true;
+    }
+    matched.into_iter().all(|hit| hit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{credits_match, distinct_lowered, eq_lowercase};
+    use music::ArtistRef;
+
+    fn artist(name: &str) -> ArtistRef {
+        ArtistRef {
+            id: None,
+            name: name.into(),
+            channel: false,
+        }
+    }
+
+    #[test]
+    fn page_artist_credit_matching_ignores_case_order_and_duplicates() {
+        let page = distinct_lowered(&[artist("Björk"), artist("ARCA"), artist("björk")]);
+        assert_eq!(page.len(), 2);
+        assert!(credits_match(&page, &[artist("arca"), artist("BJÖRK")]));
+        assert!(credits_match(
+            &page,
+            &[artist("Arca"), artist("Björk"), artist("ARCA")]
+        ));
+        assert!(!credits_match(&page, &[artist("Björk")]));
+        assert!(!credits_match(
+            &page,
+            &[artist("Björk"), artist("Arca"), artist("Other")]
+        ));
+        assert!(eq_lowercase(&"İSTANBUL".to_lowercase(), "İSTANBUL"));
+    }
 }
 
 #[cfg(test)]

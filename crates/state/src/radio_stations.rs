@@ -44,6 +44,8 @@ pub struct RadioStations {
     io: Io,
     task: Option<Task<()>>,
     server_task: Option<Task<()>>,
+    /// Server station mutations on their way to the provider, cancelled on sign-out.
+    writes: Vec<Task<()>>,
     /// The last write to the database, which the next one waits for, so changes land in the
     /// order they were made and a quick edit never outlives the delete after it.
     writing: Option<Task<()>>,
@@ -57,9 +59,14 @@ impl RadioStations {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.subscribe(&session, |this, _, event, cx| match event {
-            SessionEvent::SignedIn | SessionEvent::Reconnected => this.fetch_server(cx),
+            SessionEvent::SignedIn => {
+                this.writes.clear();
+                this.fetch_server(cx);
+            }
+            SessionEvent::Reconnected => this.fetch_server(cx),
             SessionEvent::SignedOut => {
                 this.server_task = None;
+                this.writes.clear();
                 this.server.clear();
                 this.loading = false;
                 this.error = None;
@@ -85,6 +92,7 @@ impl RadioStations {
             io,
             task: None,
             server_task: None,
+            writes: Vec::new(),
             writing: None,
         };
         stations.read_own(cx);
@@ -191,7 +199,7 @@ impl RadioStations {
                 self.relist(cx);
                 let io = self.io.clone();
                 let database = self.database.clone();
-                cx.spawn(async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     let changed = join(io.spawn(async move {
                         client.edit_radio_station(&id, &draft).await?;
                         let key = cover_key(&scope, &id);
@@ -209,8 +217,8 @@ impl RadioStations {
                         this.changed(changed, "toast-station-not-saved", cx);
                     })
                     .ok();
-                })
-                .detach();
+                });
+                self.track_write(task);
             }
         }
     }
@@ -235,7 +243,7 @@ impl RadioStations {
                 self.relist(cx);
                 let io = self.io.clone();
                 let database = self.database.clone();
-                cx.spawn(async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     let removed = join(io.spawn(async move {
                         client.remove_radio_station(&id).await?;
                         let key = cover_key(&scope, &id);
@@ -249,8 +257,8 @@ impl RadioStations {
                         this.changed(removed, "toast-station-not-removed", cx);
                     })
                     .ok();
-                })
-                .detach();
+                });
+                self.track_write(task);
             }
         }
     }
@@ -349,7 +357,7 @@ impl RadioStations {
                 let known: Vec<String> = self.server.iter().map(|kept| kept.id.clone()).collect();
                 let io = self.io.clone();
                 let database = self.database.clone();
-                cx.spawn(async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     let added = join(io.spawn(async move {
                         for draft in &drafts {
                             client.add_radio_station(draft).await?;
@@ -387,10 +395,17 @@ impl RadioStations {
                         this.changed(added, "toast-station-not-saved", cx);
                     })
                     .ok();
-                })
-                .detach();
+                });
+                self.track_write(task);
             }
         }
+    }
+
+    /// Tracks a server station mutation so finished ones are pruned and pending ones drop on
+    /// sign-out.
+    fn track_write(&mut self, task: Task<()>) {
+        self.writes.retain(|write| !write.is_ready());
+        self.writes.push(task);
     }
 
     /// Reports a change the server refused, and reads its stations back either way, so the

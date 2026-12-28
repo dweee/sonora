@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
@@ -143,6 +143,7 @@ impl Pins {
         cx.subscribe(&session, |this, _, event, _| {
             if let SessionEvent::SignedOut = event {
                 this.parted.clear();
+                this.mirrored.clear();
             }
         })
         .detach();
@@ -168,8 +169,12 @@ impl Pins {
                 let slugs = self.slugs(cx);
                 let mut pinned = self.settings.read(cx).pinned(&slugs);
                 let shelved = self.shelved(true, cx);
+                let mut live = HashMap::with_capacity(shelved.len());
+                for item in &shelved {
+                    live.entry((item.kind, item.id.as_str())).or_insert(item);
+                }
                 for pin in &mut pinned {
-                    refresh(pin, &shelved);
+                    refresh(pin, &live);
                 }
                 self.lay_out(&mut pinned, cx);
                 Rc::new(pinned)
@@ -229,8 +234,12 @@ impl Pins {
 
     fn gather_library(&self, cx: &App) -> Vec<Pin> {
         let pinned = self.dragged(cx);
+        let held: HashSet<(PinKind, &str)> = pinned
+            .iter()
+            .map(|pin| (pin.kind, pin.id.as_str()))
+            .collect();
         let mut rest = self.shelved(false, cx);
-        rest.retain(|pin| !pinned.iter().any(|held| held.same(pin)));
+        rest.retain(|pin| !held.contains(&(pin.kind, pin.id.as_str())));
         self.lay_out(&mut rest, cx);
         rest
     }
@@ -354,8 +363,29 @@ impl Pins {
         self.changed(cx);
     }
 
+    /// The slugs whose pins are shown, without allocating.
+    fn active_slugs(&self, cx: &App) -> ([&'static str; 3], usize) {
+        let session = self.session.read(cx);
+        let mut slugs = [STATIONS; 3];
+        let mut len = 0;
+        if session.shelf_in_use(Shelf::Streaming)
+            && let Some(slug) = session.provider_slug()
+        {
+            slugs[len] = slug;
+            len += 1;
+        }
+        if session.shelf_in_use(Shelf::Local) {
+            slugs[len] = session.local_slug();
+            len += 1;
+        }
+        slugs[len] = STATIONS;
+        len += 1;
+        (slugs, len)
+    }
+
     pub fn holds(&self, pin: &Pin, cx: &App) -> bool {
-        self.dragged(cx).iter().any(|held| held.same(pin))
+        let (slugs, len) = self.active_slugs(cx);
+        self.settings.read(cx).has_pin(pin, &slugs[..len])
     }
 
     pub fn toggle(&mut self, pin: Pin, cx: &mut Context<Self>) {
@@ -572,7 +602,10 @@ impl Pins {
         let slugs = self.slugs(cx);
         let session = self.session.read(cx);
         let held = self.settings.read(cx).pinned(&slugs);
-        let known = |pin: &Pin| held.iter().any(|known| known.same(pin));
+        let held_keys: HashSet<(PinKind, &str)> =
+            held.iter().map(|pin| (pin.kind, pin.id.as_str())).collect();
+        let known = |pin: &Pin| held_keys.contains(&(pin.kind, pin.id.as_str()));
+        let now_keys: HashSet<&(PinTargetKind, ItemId)> = now.iter().map(|(key, _)| key).collect();
         let arrived: Vec<_> = now
             .iter()
             .filter(|(key, pin)| !self.mirrored.contains_key(key) && !known(pin))
@@ -581,7 +614,7 @@ impl Pins {
         let left: Vec<_> = self
             .mirrored
             .iter()
-            .filter(|(key, pin)| !now.iter().any(|(held, _)| held == *key) && known(pin))
+            .filter(|(key, pin)| !now_keys.contains(key) && known(pin))
             .filter_map(|((_, id), pin)| Some((session.slug_for(id)?, pin.clone())))
             .collect();
         self.mirrored = now.into_iter().collect();
@@ -639,8 +672,8 @@ pub fn station_pin(track: &Track) -> Option<Pin> {
 /// or a row not loaded yet, keeps what was stored. So does a row with no title, or with no cover
 /// unless it is a local playlist or a folder, since a streaming playlist has none until its
 /// mosaic is drawn while the other two with nothing pictured inside truly have none.
-fn refresh(pin: &mut Pin, shelved: &[Pin]) {
-    let Some(live) = shelved.iter().find(|live| live.same(pin)) else {
+fn refresh(pin: &mut Pin, shelved: &HashMap<(PinKind, &str), &Pin>) {
+    let Some(live) = shelved.get(&(pin.kind, pin.id.as_str())) else {
         return;
     };
     if !live.title.is_empty() {

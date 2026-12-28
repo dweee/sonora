@@ -342,6 +342,7 @@ impl TitleBar {
             .session
             .read(cx)
             .providers()
+            .iter()
             .filter(|info| info.spare || info.several || info.identities.len() > 1)
             .map(|info| info.kind)
             .collect();

@@ -1489,6 +1489,10 @@ pub struct AppSettings {
     profile_files: ProfileFiles,
     /// The debounced write of the named equalizer profiles.
     save_profiles: Option<Task<()>>,
+    /// Whether the user edited profiles before the startup scan finished.
+    profiles_edited: bool,
+    /// The startup scan of user themes and named equalizer profiles off the UI thread.
+    extras: Option<Task<()>>,
     /// The theme files in the user's themes folder.
     themes: Vec<ThemeVariant>,
     /// The bundled themes and `themes`, grouped the way the Appearance page lists them.
@@ -1534,15 +1538,21 @@ pub(crate) struct PlayingProfileChanged;
 impl EventEmitter<PlayingProfileChanged> for AppSettings {}
 
 impl AppSettings {
-    /// Loads from the standard config and data paths.
+    /// Loads from the standard config and data paths, deferring full theme and equalizer profile
+    /// directory scans until [`Self::load_extras`] runs them off the UI thread.
     pub fn load(database: Database) -> Self {
-        Self::load_from(settings_path(), StateStore::new(database))
+        Self::load_from_inner(settings_path(), StateStore::new(database), true)
+    }
+
+    #[cfg(test)]
+    fn load_from(path: PathBuf, store: StateStore) -> Self {
+        Self::load_from_inner(path, store, false)
     }
 
     /// A missing or unreadable `state.sqlite` row yields the default runtime state. Without a
     /// `settings.toml`, the `settings.json` an older Sonora kept beside it is moved over once,
     /// and without either a file holding only the header is made, so there is one to edit.
-    fn load_from(path: PathBuf, store: StateStore) -> Self {
+    fn load_from_inner(path: PathBuf, store: StateStore, defer_extras: bool) -> Self {
         let mut state = match store.load() {
             Ok(Some(saved)) => saved,
             Ok(None) => StateValues::default(),
@@ -1560,13 +1570,17 @@ impl AppSettings {
             }
         };
         let profiles_path = profiles_path(&path);
-        let (named, profile_files) = load_profiles(&profiles_path);
+        let (named, profile_files) = match defer_extras {
+            true => (Vec::new(), ProfileFiles::default()),
+            false => load_profiles(&profiles_path),
+        };
         let read = bytes.map(|bytes| {
             let text = String::from_utf8_lossy(&bytes);
             warn_unknown(&path, &text);
             (file::read(&text), bytes)
         });
         let mut unmoved = false;
+        let mut imported_profiles = false;
         let (values, writable, disk, broken, named, profile_files) = match read {
             Some((Ok(values), bytes)) => {
                 (values, writable, Some(bytes), None, named, profile_files)
@@ -1583,14 +1597,17 @@ impl AppSettings {
                 )
             }
             None if writable => match legacy::import(&path, &profiles_path, &mut state, &store) {
-                Ok(Some(imported)) => (
-                    imported.values,
-                    true,
-                    Some(imported.disk),
-                    None,
-                    imported.named,
-                    imported.files,
-                ),
+                Ok(Some(imported)) => {
+                    imported_profiles = true;
+                    (
+                        imported.values,
+                        true,
+                        Some(imported.disk),
+                        None,
+                        imported.named,
+                        imported.files,
+                    )
+                }
                 Err(error) => {
                     log::error!("settings: {error:#}");
                     unmoved = true;
@@ -1619,9 +1636,19 @@ impl AppSettings {
         if profiles.is_empty() {
             profiles.push(Profile::flat());
         }
-        let values = values.settled(&profiles);
+        // Device rules are settled against stored profiles; when named profiles are deferred,
+        // `load_extras` settles them once the folder finishes scanning.
+        let values = match defer_extras && !imported_profiles {
+            true => values,
+            false => values.settled(&profiles),
+        };
 
-        let themes = themes::load(&themes_path(&path), &[]).themes;
+        let themes = match defer_extras {
+            true => themes::load_one(&themes_path(&path), &values.appearance.theme)
+                .into_iter()
+                .collect(),
+            false => themes::load(&themes_path(&path), &[]).themes,
+        };
         let families = themes::catalog(&themes);
 
         Self {
@@ -1631,6 +1658,8 @@ impl AppSettings {
             profiles,
             profile_files,
             save_profiles: None,
+            profiles_edited: imported_profiles,
+            extras: None,
             themes,
             families,
             system_accent_colour: None,
@@ -2936,6 +2965,11 @@ impl AppSettings {
         gather(&self.state.pinned, slugs)
     }
 
+    /// Whether any provider in `slugs` holds `pin`, without allocating the gathered list.
+    pub fn has_pin(&self, pin: &Pin, slugs: &[&str]) -> bool {
+        shown(&self.state.pinned, slugs).any(|(_, held)| held.pin.same(pin))
+    }
+
     pub fn resume(&self) -> Option<&Resume> {
         self.state.resume.as_ref()
     }
@@ -3691,6 +3725,66 @@ impl AppSettings {
     }
 
     /// Watches the settings, the themes and the equalizer profiles for changes made by another program.
+    /// Scans the user's themes and named equalizer profiles off the UI thread after startup.
+    pub(crate) fn load_extras(&mut self, io: crate::Io, cx: &mut Context<Self>) {
+        let themes_dir = themes_path(&self.path);
+        let profiles_dir = (!self.profiles_edited).then(|| profiles_path(&self.path));
+        self.extras = Some(cx.spawn(async move |this, cx| {
+            let loaded = io
+                .spawn_blocking(move || {
+                    let themes = themes::load(&themes_dir, &[]).themes;
+                    let profiles = profiles_dir.map(|dir| load_profiles(&dir));
+                    (themes, profiles)
+                })
+                .await;
+            let Ok((themes, profiles)) = loaded else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.extras = None;
+                let previous_theme = this.theme_overrides();
+                let themes_changed = themes != this.themes;
+                if themes_changed {
+                    this.families = themes::catalog(&themes);
+                    this.themes = themes;
+                }
+                let mut profiles_changed = false;
+                let mut playing_changed = false;
+                if let Some((named, files)) = profiles {
+                    let playing = this.equalizer_profile_name().to_owned();
+                    let curve = this.equalizer_curve();
+                    this.profile_files = files;
+                    for profile in named {
+                        if !this.profiles.iter().any(|held| held.name == profile.name) {
+                            this.profiles.push(profile);
+                            profiles_changed = true;
+                        }
+                    }
+                    if this.state.equalizer_scratch.is_none()
+                        && !this.profiles_edited
+                        && this.profiles.len() > 1
+                    {
+                        let before = this.profiles.len();
+                        this.profiles.retain(|profile| !profile.name.is_empty());
+                        profiles_changed |= this.profiles.len() != before;
+                    }
+                    settle_rules(&mut this.values.equalizer.rules, &this.profiles);
+                    playing_changed =
+                        playing != this.equalizer_profile_name() || curve != this.equalizer_curve();
+                }
+                if previous_theme != this.theme_overrides() {
+                    cx.emit(Reloaded);
+                } else if playing_changed {
+                    cx.emit(PlayingProfileChanged);
+                }
+                if themes_changed || profiles_changed {
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
     pub fn watch_files(&mut self, cx: &mut Context<Self>) {
         let (Some(folder), Some(settings_name)) = (self.path.parent(), self.path.file_name())
         else {

@@ -66,6 +66,9 @@ pub struct ScrobbleRow {
     /// Whether the service was last told that something plays, so a pause, an end or a quit
     /// has a status to take back.
     shown: bool,
+    /// Whether the user connected or disconnected this service since startup, so a delayed
+    /// startup read cannot overwrite their choice.
+    touched: bool,
     /// The tasks that serve the service, started the first time it has an account.
     lines: Option<Lines>,
     /// The account the sender was last handed, `None` while it holds the listens back.
@@ -228,6 +231,8 @@ pub struct Scrobbling {
     /// Applies what the services' answers say about the stored key. `wiring` holds a sender, so
     /// it runs as long as this entity does.
     _hearing: Task<()>,
+    /// Reads every service's stored account off the UI thread at startup.
+    loading: Option<Task<()>>,
     link: Option<Task<()>>,
     waiting: Option<AbortHandle>,
 }
@@ -290,6 +295,7 @@ impl Scrobbling {
                 sent: false,
                 refused: false,
                 shown: false,
+                touched: false,
             })
             .collect();
 
@@ -320,11 +326,12 @@ impl Scrobbling {
                 verdicts,
             },
             _hearing: hearing,
+            loading: None,
             link: None,
             waiting: None,
         };
-        scrobbling.load();
         scrobbling.rebuild(cx);
+        scrobbling.load(cx);
         scrobbling
     }
 
@@ -362,6 +369,7 @@ impl Scrobbling {
 
         self.stop();
         let service = self.rows[index].service.clone();
+        self.rows[index].touched = true;
         self.rows[index].state = ScrobbleState::Linking;
         cx.notify();
 
@@ -411,6 +419,7 @@ impl Scrobbling {
         self.stop();
         scrobble::forget(service);
         if let Some(row) = self.rows.iter_mut().find(|row| row.id() == service) {
+            row.touched = true;
             row.hide();
             if let Some(lines) = &row.lines {
                 lines.submit.ask(Submit::Forget);
@@ -446,12 +455,40 @@ impl Scrobbling {
         }
     }
 
-    /// Reads every service's account from the accounts folder.
-    fn load(&mut self) {
-        for row in &mut self.rows {
-            row.account = scrobble::load(row.id());
-            row.start(&self.wiring);
-        }
+    /// Reads every service's account from the accounts folder off the UI thread.
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<&'static str> = self.rows.iter().map(ScrobbleRow::id).collect();
+        let io = self.io.clone();
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let loaded = io
+                .spawn_blocking(move || {
+                    ids.into_iter()
+                        .map(|id| (id, scrobble::load(id)))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let Ok(accounts) = loaded else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.loading = None;
+                for (id, account) in accounts {
+                    let Some(row) = this.rows.iter_mut().find(|row| row.id() == id) else {
+                        continue;
+                    };
+                    if row.touched || row.linking() {
+                        continue;
+                    }
+                    row.account = account;
+                    row.start(&this.wiring);
+                }
+                this.rebuild(cx);
+                if this.since.is_some() {
+                    this.show(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Rereads which services are switched on and rebuilds each row's state. A row in the middle

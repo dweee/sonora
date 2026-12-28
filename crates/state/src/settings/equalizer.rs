@@ -282,6 +282,7 @@ impl AppSettings {
     /// Saves the profiles after a change: the unnamed one with the runtime state, the named ones
     /// as files once the edits pause, and the settings for the choice and the rules.
     fn store_profiles(&mut self, cx: &mut Context<Self>) {
+        self.profiles_edited = true;
         self.state.equalizer_scratch = self.equalizer_scratch().map(|at| self.profiles[at].clone());
         self.schedule_state_save(cx);
         self.schedule_save(cx);

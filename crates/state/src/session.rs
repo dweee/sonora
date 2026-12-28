@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,7 @@ enum SecretInput {
     Manual,
 }
 
+#[derive(Clone)]
 pub struct ProviderInfo {
     pub slug: &'static str,
     /// The provider the account belongs to, the same for every account of one provider.
@@ -112,6 +114,15 @@ pub enum Source {
 pub struct Session {
     state: SessionState,
     providers: Vec<Arc<dyn MusicProvider>>,
+    /// Cached snapshot of [`Self::providers`], invalidated whenever provider, account, active,
+    /// awaiting or error state changes.
+    provider_info: OnceCell<Vec<ProviderInfo>>,
+    /// Discovers multi-server siblings and spare slots off the UI thread at startup.
+    discover: Option<Task<()>>,
+    /// Remembered sibling slug awaiting initial discovery before restoring.
+    pending_restore: Option<String>,
+    /// Whether `restore` was requested while [`Self::discover`] was still running for a sibling.
+    waiting_restore: bool,
     active: Option<usize>,
     awaiting: Option<usize>,
     resume: Option<Resume>,
@@ -137,6 +148,10 @@ pub struct Session {
     local_only: bool,
     local_provider: Arc<dyn MusicProvider>,
     local_folders: Vec<PathBuf>,
+    /// Canonicalized copies of [`Self::local_folders`], kept off the UI thread so `scans` and
+    /// folder overlap checks avoid redundant filesystem canonicalization.
+    canonical_folders: Vec<PathBuf>,
+    canonicalize: Option<Task<()>>,
     /// Retains folder ordering across multiple outstanding removal Undo actions.
     local_order: Vec<PathBuf>,
     local_client: Option<Arc<dyn MusicApi>>,
@@ -179,35 +194,25 @@ impl Session {
         cx: &mut Context<Self>,
     ) -> Self {
         let remembered = settings.read(cx).provider().map(str::to_owned);
-        let providers: Vec<Arc<dyn MusicProvider>> = providers
-            .into_iter()
-            .flat_map(|provider| {
-                let siblings = provider.siblings();
-                std::iter::once(provider).chain(siblings)
-            })
-            .collect();
         let local_folders = settings.read(cx).local_folders().to_vec();
-        // a further account signed out since leaves its slug behind, and its provider's first
-        // account takes over, handing on from there like any account that cannot be opened
+        let local_only = remembered.as_deref() == Some(local_provider.slug());
         let active = remembered.as_deref().and_then(|remembered| {
             providers
                 .iter()
                 .position(|provider| provider.slug() == remembered)
-                .or_else(|| {
-                    let kind = music::credentials::kind(remembered);
-                    (kind != remembered)
-                        .then(|| {
-                            providers
-                                .iter()
-                                .position(|provider| provider.slug() == kind)
-                        })
-                        .flatten()
-                })
         });
+        let pending_restore = match (!local_only && active.is_none(), remembered) {
+            (true, Some(slug)) if music::credentials::kind(&slug) != slug => Some(slug),
+            _ => None,
+        };
         let local_playback = local_provider.playback_factory();
         let mut session = Self {
             state: SessionState::SignedOut,
             providers,
+            provider_info: OnceCell::new(),
+            discover: None,
+            pending_restore,
+            waiting_restore: false,
             active,
             awaiting: None,
             resume: None,
@@ -226,9 +231,11 @@ impl Session {
             input: None,
             window: None,
             window_task: None,
-            local_only: remembered.as_deref() == Some(local_provider.slug()),
+            local_only,
             local_provider,
             local_order: local_folders.clone(),
+            canonical_folders: local_folders.clone(),
+            canonicalize: None,
             local_folders,
             local_client: None,
             local_tracks: HashMap::new(),
@@ -248,7 +255,8 @@ impl Session {
             libraries: None,
             libraries_task: None,
         };
-        session.keep_spares();
+        session.discover_providers(cx);
+        session.refresh_canonical_folders(cx);
         session.restore_local(cx);
         session
     }
@@ -292,6 +300,7 @@ impl Session {
         self.release(cx);
         self.active = None;
         self.local_only = true;
+        self.invalidate_providers();
         self.settings.update(cx, |settings, cx| {
             settings.set_provider(Some(self.local_slug()), cx);
         });
@@ -376,10 +385,21 @@ impl Session {
             .collect()
     }
 
+    /// Drops the cached [`ProviderInfo`] list so the next call to [`Self::providers`] rebuilds it.
+    fn invalidate_providers(&mut self) {
+        self.provider_info.take();
+    }
+
     /// Every account slot worth showing, the accounts of one provider together and in the order
     /// they were added. A provider that keeps several accounts shows each stored one and a single
     /// empty slot to add another, and an empty slot shows anyway while it signs in or failed to.
-    pub fn providers(&self) -> impl Iterator<Item = ProviderInfo> + '_ {
+    pub fn providers(&self) -> &[ProviderInfo] {
+        self.provider_info
+            .get_or_init(|| self.build_provider_info())
+    }
+
+    /// Builds the cached snapshot returned by [`Self::providers`].
+    fn build_provider_info(&self) -> Vec<ProviderInfo> {
         let stored: Vec<bool> = self
             .providers
             .iter()
@@ -449,8 +469,10 @@ impl Session {
                 (before > 0).then_some(before + 1)
             })
             .collect();
-        shown.into_iter().zip(labels.into_iter().zip(numbers)).map(
-            move |((index, several), (label, number))| {
+        shown
+            .into_iter()
+            .zip(labels.into_iter().zip(numbers))
+            .map(|((index, several), (label, number))| {
                 let provider = &self.providers[index];
                 let kind = provider.kind();
                 let spare = !stored[index]
@@ -489,8 +511,8 @@ impl Session {
                         _ => None,
                     },
                 }
-            },
-        )
+            })
+            .collect()
     }
 
     /// Every account slot `providers` lists, then offline.
@@ -500,35 +522,125 @@ impl Session {
             active: self.local_only,
         };
         self.providers()
+            .iter()
+            .cloned()
             .map(Source::Account)
             .chain(std::iter::once(offline))
     }
 
-    /// Adds an empty account slot to every provider that keeps several accounts and has none
+    /// Discovers multi-server siblings and spare slots off the UI thread at startup. Slots only
+    /// join the end of `self.providers`, which keeps every existing index valid.
+    fn discover_providers(&mut self, cx: &mut Context<Self>) {
+        let multi: Vec<Arc<dyn MusicProvider>> = self
+            .providers
+            .iter()
+            .filter(|provider| provider.keeps_several() && provider.slug() == provider.kind())
+            .cloned()
+            .collect();
+        if multi.is_empty() {
+            return;
+        }
+        let io = self.io.clone();
+        self.discover = Some(cx.spawn(async move |this, cx| {
+            let discovered = io
+                .spawn_blocking(move || {
+                    let mut extra = Vec::new();
+                    for provider in multi {
+                        let siblings = provider.siblings();
+                        let free = !provider.stored() || siblings.iter().any(|slot| !slot.stored());
+                        extra.extend(siblings);
+                        if !free {
+                            extra.extend(provider.spare());
+                        }
+                    }
+                    extra
+                })
+                .await;
+            let Ok(extra) = discovered else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.discover = None;
+                let mut added = false;
+                for slot in extra {
+                    if !this
+                        .providers
+                        .iter()
+                        .any(|existing| existing.slug() == slot.slug())
+                    {
+                        this.providers.push(slot);
+                        added = true;
+                    }
+                }
+                if added {
+                    this.invalidate_providers();
+                }
+                if let Some(remembered) = this.pending_restore.take() {
+                    // A further account signed out since leaves its slug behind, and its
+                    // provider's first account takes over.
+                    this.active = this
+                        .providers
+                        .iter()
+                        .position(|provider| provider.slug() == remembered)
+                        .or_else(|| {
+                            let kind = music::credentials::kind(&remembered);
+                            (kind != remembered)
+                                .then(|| {
+                                    this.providers
+                                        .iter()
+                                        .position(|provider| provider.slug() == kind)
+                                })
+                                .flatten()
+                        });
+                    this.invalidate_providers();
+                    if std::mem::take(&mut this.waiting_restore) {
+                        match this.active {
+                            Some(active) => this.restore_at(active, cx),
+                            None => {
+                                this.state = SessionState::SignedOut;
+                                cx.notify();
+                                cx.emit(SessionEvent::SignedOut);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if added {
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Adds an empty account slot for `kind` when it keeps several accounts and has no free slot
     /// left, so there is always one to sign another server in to. A slot only joins the end of
     /// the list, which keeps every index the session holds pointing at the same account.
-    fn keep_spares(&mut self) {
-        let mut spares = Vec::new();
-        for provider in &self.providers {
-            let kind = provider.kind();
-            if !provider.keeps_several() || provider.slug() != kind {
-                continue;
-            }
-            let free = self
-                .providers
-                .iter()
-                .any(|slot| slot.kind() == kind && !slot.stored());
-            if !free {
-                spares.extend(provider.spare());
-            }
+    fn keep_spare_for(&mut self, kind: &'static str) {
+        let Some(base) = self
+            .providers
+            .iter()
+            .find(|provider| provider.keeps_several() && provider.slug() == kind)
+            .cloned()
+        else {
+            return;
+        };
+        let free = self
+            .providers
+            .iter()
+            .any(|slot| slot.kind() == kind && !slot.stored());
+        if !free && let Some(spare) = base.spare() {
+            self.providers.push(spare);
+            self.invalidate_providers();
         }
-        self.providers.extend(spares);
     }
 
     /// The providers with an account stored. A stored guest session is not an account, so it is
     /// left out even while it is the one in use.
-    pub fn connected(&self) -> impl Iterator<Item = ProviderInfo> + '_ {
-        self.providers().filter(|info| info.stored && !info.guest)
+    pub fn connected(&self) -> impl Iterator<Item = &ProviderInfo> + '_ {
+        self.providers()
+            .iter()
+            .filter(|info| info.stored && !info.guest)
     }
 
     /// Whether the current provider's tracks need the Widevine module and it has an account.
@@ -582,6 +694,7 @@ impl Session {
             self.cancel_sign_in(cx);
         }
         self.providers[index].sign_out();
+        self.invalidate_providers();
         cx.notify();
     }
 
@@ -602,6 +715,7 @@ impl Session {
         self.release(cx);
         self.local_only = false;
         self.active = Some(index);
+        self.invalidate_providers();
         self.restore(cx);
     }
 
@@ -631,6 +745,7 @@ impl Session {
             .any(|identity| identity.active && identity.account.id == id);
         if !current {
             provider.choose_identity(id)?;
+            self.invalidate_providers();
         }
         let in_use = self.provider_slug() == Some(slug) && !self.local_only;
         let signed_in = matches!(self.state, SessionState::SignedIn(_));
@@ -893,6 +1008,7 @@ impl Session {
             anyhow::bail!("no stored account can be limited to a library");
         };
         provider.choose_libraries(libraries)?;
+        self.invalidate_providers();
         if self.provider_slug() == Some(provider.slug()) {
             self.reload(cx);
         }
@@ -909,9 +1025,16 @@ impl Session {
         if self.local_only {
             return self.use_local(cx);
         }
+        if self.pending_restore.is_some() && self.discover.is_some() {
+            self.waiting_restore = true;
+            self.state = SessionState::Restoring;
+            cx.notify();
+            return;
+        }
         self.passed.clear();
         let Some(active) = self.active else {
             self.state = SessionState::SignedOut;
+            self.invalidate_providers();
             cx.notify();
             cx.emit(SessionEvent::SignedOut);
             return;
@@ -921,6 +1044,7 @@ impl Session {
 
     fn restore_at(&mut self, index: usize, cx: &mut Context<Self>) {
         self.active = Some(index);
+        self.invalidate_providers();
         // In offline mode the account is not reached at all. Going online tries it again.
         if self.settings.read(cx).offline_mode() && self.providers[index].stored() {
             log::info!("session: offline mode is on, carrying on offline");
@@ -934,14 +1058,17 @@ impl Session {
         self.task = Some(cx.spawn(async move |this, cx| {
             let restored = join(io.spawn(async move { provider.restore().await })).await;
 
-            this.update(cx, |this, cx| match restored {
-                Ok(Some(session)) => this.signed_in(session, index, cx),
-                Ok(None) => this.fall_back(index, None, cx),
-                // An account that is only out of reach is kept, and the app carries on offline.
-                Err(error) if Failure::new(&error).offline() && this.stored_active() => {
-                    this.failed(&error, cx)
+            this.update(cx, |this, cx| {
+                this.invalidate_providers();
+                match restored {
+                    Ok(Some(session)) => this.signed_in(session, index, cx),
+                    Ok(None) => this.fall_back(index, None, cx),
+                    // An account that is only out of reach is kept, and the app carries on offline.
+                    Err(error) if Failure::new(&error).offline() && this.stored_active() => {
+                        this.failed(&error, cx)
+                    }
+                    Err(error) => this.fall_back(index, Some(&error), cx),
                 }
-                Err(error) => this.fall_back(index, Some(&error), cx),
             })
             .ok();
         }));
@@ -996,6 +1123,7 @@ impl Session {
                     provider.name()
                 );
                 self.error = Some((failed, Failure::new(error)));
+                self.invalidate_providers();
                 Toasts::with_detail(
                     Outcome::Failed,
                     "toast-restore-failed",
@@ -1075,6 +1203,7 @@ impl Session {
         self.error = None;
         self.awaiting = Some(index);
         self.state = SessionState::Authorizing(None);
+        self.invalidate_providers();
         cx.notify();
 
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -1125,6 +1254,7 @@ impl Session {
                 this.prompt_task = None;
                 this.input = None;
                 this.window = None;
+                this.invalidate_providers();
                 match authorized {
                     Ok(session) => this.signed_in(session, index, cx),
                     Err(error) => this.failed(&error, cx),
@@ -1151,9 +1281,11 @@ impl Session {
         if let Some(resume) = self.resume.take() {
             self.active = Some(resume.index);
             self.state = resume.state;
+            self.invalidate_providers();
             cx.notify();
             return;
         }
+        self.invalidate_providers();
         if self.local_only {
             return self.back_to_local(cx);
         }
@@ -1333,6 +1465,7 @@ impl Session {
         if let Some(index) = target {
             self.providers[index].sign_out();
         }
+        self.invalidate_providers();
         self.release(cx);
         let remaining = self.providers.iter().enumerate().find(|(index, provider)| {
             Some(*index) != target && Some(*index) != pending && provider.stored()
@@ -1340,6 +1473,7 @@ impl Session {
         match remaining {
             Some((index, _)) => {
                 self.active = Some(index);
+                self.invalidate_providers();
                 self.restore(cx);
             }
             None => self
@@ -1399,6 +1533,8 @@ impl Session {
         self.input = None;
         self.window = None;
         self.window_task = None;
+        self.pending_restore = None;
+        self.waiting_restore = false;
         self.awaiting = None;
         self.resume = None;
         self.client = None;
@@ -1409,6 +1545,7 @@ impl Session {
         self.features = Features::default();
         self.local_only = false;
         self.state = SessionState::SignedOut;
+        self.invalidate_providers();
         cx.notify();
         cx.emit(SessionEvent::SignedOut);
     }
@@ -1434,7 +1571,9 @@ impl Session {
         self.error = self.error.take().filter(|(failed, _)| *failed != index);
         self.passed.clear();
         let slug = self.providers[index].slug();
-        self.keep_spares();
+        let kind = self.providers[index].kind();
+        self.keep_spare_for(kind);
+        self.invalidate_providers();
         self.settings.update(cx, |settings, cx| {
             settings.set_provider(Some(slug), cx);
         });
@@ -1511,6 +1650,7 @@ impl Session {
             let restored = join(io.spawn(async move { provider.restore().await })).await;
             this.update(cx, |this, cx| {
                 this.reconnecting = false;
+                this.invalidate_providers();
                 // A sign-in started meanwhile owns the session now, so a late answer about the
                 // old account must not end it.
                 let owned =
@@ -1592,9 +1732,11 @@ impl Session {
         if let Some(resume) = self.resume.take() {
             self.active = Some(resume.index);
             self.state = resume.state;
+            self.invalidate_providers();
             cx.notify();
             return;
         }
+        self.invalidate_providers();
         if self.local_only {
             return self.back_to_local(cx);
         }
@@ -1618,15 +1760,54 @@ impl Session {
         self.rescan_local(ScanDepth::Quick, cx);
     }
 
+    /// Resolves canonical paths for [`Self::local_folders`] off the UI thread so `scans` and
+    /// overlap checks do not re-canonicalize configured folders on hot paths.
+    fn refresh_canonical_folders(&mut self, cx: &mut Context<Self>) {
+        if self.local_folders.is_empty() {
+            self.canonical_folders.clear();
+            self.canonicalize = None;
+            return;
+        }
+        let folders = self.local_folders.clone();
+        let io = self.io.clone();
+        self.canonicalize = Some(cx.spawn(async move |this, cx| {
+            let resolved = io
+                .spawn_blocking(move || {
+                    folders
+                        .into_iter()
+                        .map(|folder| std::fs::canonicalize(&folder).unwrap_or(folder))
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let Ok(resolved) = resolved else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                this.canonicalize = None;
+                this.canonical_folders = resolved;
+            })
+            .ok();
+        }));
+    }
+
     /// Whether the local library scans `path`, because it is a configured music folder or sits
     /// inside one. Only a scanned file reaches the library, so anything else is beyond its
     /// reach until the folder is added.
     pub fn scans(&self, path: &Path) -> bool {
+        if self.local_folders.is_empty() {
+            return false;
+        }
+        if self
+            .local_folders
+            .iter()
+            .any(|folder| path.starts_with(folder))
+        {
+            return true;
+        }
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.local_folders.iter().any(|folder| {
-            let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
-            path.starts_with(&folder)
-        })
+        self.canonical_folders
+            .iter()
+            .any(|folder| path.starts_with(folder))
     }
 
     /// Adds a folder to the local library, then rescans every configured folder together so
@@ -1638,8 +1819,13 @@ impl Session {
     /// Same as [`Session::add_local_folder`], for a batch picked in one native dialog.
     pub fn add_local_folders(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let mut folders = self.local_folders.clone();
+        let mut canonical = self.canonical_folders.clone();
         for path in paths {
-            if folders.iter().any(|existing| overlaps(existing, &path)) {
+            let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if canonical
+                .iter()
+                .any(|existing| overlaps_canonical(existing, &resolved))
+            {
                 log::warn!(
                     "session: {} overlaps an already-added local folder",
                     path.display()
@@ -1649,6 +1835,7 @@ impl Session {
             self.local_order.retain(|existing| existing != &path);
             self.local_order.push(path.clone());
             folders.push(path);
+            canonical.push(resolved);
         }
         if folders.len() == self.local_folders.len() {
             return;
@@ -1695,10 +1882,11 @@ impl Session {
             );
             return;
         }
+        let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if self
-            .local_folders
+            .canonical_folders
             .iter()
-            .any(|existing| overlaps(existing, &path))
+            .any(|existing| overlaps_canonical(existing, &resolved))
         {
             return;
         }
@@ -1745,6 +1933,8 @@ impl Session {
         let revision = self.local_revision;
         self.local_task = None;
         self.local_folders = folders.clone();
+        self.canonical_folders = folders.clone();
+        self.refresh_canonical_folders(cx);
         self.settings.update(cx, |settings, cx| {
             settings.set_local_folders(folders.clone(), cx)
         });
@@ -1874,10 +2064,8 @@ pub(crate) fn folder_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Whether `a` and `b` are the same directory, or one contains the other — either way, scanning
-/// both would double-count the tracks they share.
-fn overlaps(a: &Path, b: &Path) -> bool {
-    let a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    a == b || a.starts_with(&b) || b.starts_with(&a)
+/// Whether already-canonicalized paths `a` and `b` are the same directory, or one contains
+/// the other — either way, scanning both would double-count the tracks they share.
+fn overlaps_canonical(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
 }

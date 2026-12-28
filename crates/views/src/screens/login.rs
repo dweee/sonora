@@ -57,6 +57,127 @@ const POOLS: [(f32, f32, f32, f32); 3] = [
     (0.50, 0.65, 0.52, 0.7),
 ];
 
+/// The animated lattice behind the sign-in card, kept as its own view so its 30–60 Hz drift
+/// and hover glow redraw it alone without rebuilding the card and its provider list.
+struct LoginBackdrop {
+    /// The provider under the pointer, whose brand the glow behind it takes.
+    hovered: Option<&'static str>,
+    /// Where the glow sits: behind the middle of the card at the height the pointer entered
+    /// the hovered row. It stays put while the glow fades out.
+    glow_at: Option<Point<Pixels>>,
+    glow: f32,
+    lamp: Hsla,
+    started: Instant,
+    pacing: Option<Task<()>>,
+}
+
+impl LoginBackdrop {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let settings = Sonora::global(cx).settings.clone();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        Self {
+            hovered: None,
+            glow_at: None,
+            glow: 0.,
+            lamp: cx.theme().foreground,
+            started: Instant::now(),
+            pacing: None,
+        }
+    }
+
+    /// Lights the glow behind the card at the height the pointer came into the row, in the
+    /// provider's brand, and lets it fade once the pointer leaves.
+    fn hover(&mut self, slug: &'static str, inside: bool, window: &Window, cx: &mut Context<Self>) {
+        match inside {
+            true => {
+                let entered = window.mouse_position();
+                self.hovered = Some(slug);
+                self.glow_at = Some(point(window.viewport_size().width / 2., entered.y));
+            }
+            false if self.hovered == Some(slug) => self.hovered = None,
+            false => {}
+        }
+        cx.notify();
+    }
+
+    /// Eases the glow one step toward its targets and asks for the lattice's next frame on the
+    /// shared tick, faster while the glow is still moving.
+    fn pace(&mut self, lamp: Hsla, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match self.hovered {
+            Some(_) => 1.,
+            None => 0.,
+        };
+        self.glow += (target - self.glow) * EASE;
+        if self.hovered.is_some() {
+            self.lamp = mix(self.lamp, lamp, EASE);
+        }
+        let fading = (target - self.glow).abs() > SETTLED;
+        if self.pacing.is_some() {
+            return;
+        }
+        let ticks = match fading {
+            true => FADE_TICKS,
+            false => DRIFT_TICKS,
+        };
+        let timer = crate::shared::animation::next(ticks, cx);
+        let handle = window.window_handle();
+        self.pacing = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            if this
+                .update(cx, |this, cx| {
+                    this.pacing = None;
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            handle
+                .update(cx, |_, window, _| window.on_next_frame(|_, _| {}))
+                .ok();
+        }));
+    }
+}
+
+impl Render for LoginBackdrop {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        let lamp = match self.hovered {
+            Some(slug) => ProviderMark::of(slug).brand(cx),
+            None => self.lamp,
+        };
+        let animates = ui::motion::animates(cx);
+        match animates {
+            true => self.pace(lamp, window, cx),
+            false => {
+                self.glow = f32::from(u8::from(self.hovered.is_some()));
+                self.lamp = lamp;
+            }
+        }
+        let time = match animates {
+            true => self.started.elapsed().as_secs_f32(),
+            false => 0.,
+        };
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let radius: Option<Pixels> = None;
+
+        div().size_full().child(
+            Lattice::new(POOLS.map(|(h, s, l, a)| hsla(h, s, l, a)))
+                .stage(Hsla {
+                    a: 1.,
+                    ..theme.background
+                })
+                .lamp(self.lamp)
+                .glow(self.glow_at, self.glow)
+                .time(time)
+                .when_some(radius, |this, radius| this.corner_radius(radius)),
+        )
+    }
+}
+
 pub struct LoginView {
     session: Entity<Session>,
     usage: Entity<Usage>,
@@ -68,15 +189,7 @@ pub struct LoginView {
     choosing: Option<(&'static str, &'static str)>,
     /// Whether a method picked in that dialog is running, so the dialog closes once it settles.
     choice_running: bool,
-    /// The provider under the pointer, whose brand the glow behind it takes.
-    hovered: Option<&'static str>,
-    /// Where the glow sits: behind the middle of the card at the height the pointer entered
-    /// the hovered row. It stays put while the glow fades out.
-    glow_at: Option<Point<Pixels>>,
-    glow: f32,
-    lamp: Hsla,
-    started: Instant,
-    pacing: Option<Task<()>>,
+    backdrop: Entity<LoginBackdrop>,
     scrollbar: Entity<Scrollbar>,
 }
 
@@ -85,6 +198,7 @@ impl LoginView {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         let usage = Sonora::global(cx).usage.clone();
         cx.observe(&usage, |_, _, cx| cx.notify()).detach();
+        let backdrop = cx.new(LoginBackdrop::new);
         Self {
             session,
             usage,
@@ -94,12 +208,7 @@ impl LoginView {
             manual_secret: None,
             choosing: None,
             choice_running: false,
-            hovered: None,
-            glow_at: None,
-            glow: 0.,
-            lamp: cx.theme().foreground,
-            started: Instant::now(),
-            pacing: None,
+            backdrop,
             scrollbar: cx.new(|_| Scrollbar::inset()),
         }
     }
@@ -192,27 +301,34 @@ impl LoginView {
     /// goes straight through, a server asks for its address and credentials, and anything with
     /// a choice to make puts the choice up in a dialog.
     fn pick(&mut self, slug: &'static str, cx: &mut Context<Self>) {
-        let Some(info) = self
+        let Some((name, methods, web_sign_in)) = self
             .session
             .read(cx)
             .providers()
+            .iter()
             .find(|info| info.slug == slug)
+            .map(|info| {
+                (
+                    info.name,
+                    SignIn::offered(&info.options, false),
+                    info.web_sign_in,
+                )
+            })
         else {
             return;
         };
-        let methods = SignIn::offered(&info.options, false);
         let buttons: usize = methods
             .iter()
-            .map(|method| method.buttons(info.web_sign_in))
+            .map(|method| method.buttons(web_sign_in))
             .sum();
         match methods.as_slice() {
             [SignIn::Credentials { .. }] => self.open_credentials(slug, cx),
-            [SignIn::Secret] if buttons == 1 => self.start_manual(slug, info.name, cx),
+            [SignIn::Secret] if buttons == 1 => self.start_manual(slug, name, cx),
             [method] if buttons == 1 => self.start(slug, method.clone(), cx),
             [] => {}
             _ => {
                 self.acted(cx);
-                self.choosing = Some((slug, info.name));
+                self.choosing = Some((slug, name));
                 cx.notify();
             }
         }
@@ -224,57 +340,11 @@ impl LoginView {
         cx.notify();
     }
 
-    /// Lights the glow behind the card at the height the pointer came into the row, in the
-    /// provider's brand, and lets it fade once the pointer leaves.
+    /// Forwards row hover to the animated backdrop so moving the pointer across providers does
+    /// not redraw the sign-in card.
     fn hover(&mut self, slug: &'static str, inside: bool, window: &Window, cx: &mut Context<Self>) {
-        match inside {
-            true => {
-                let entered = window.mouse_position();
-                self.hovered = Some(slug);
-                self.glow_at = Some(point(window.viewport_size().width / 2., entered.y));
-            }
-            false if self.hovered == Some(slug) => self.hovered = None,
-            false => {}
-        }
-        cx.notify();
-    }
-
-    /// Eases the glow one step toward its targets and asks for the lattice's next frame on the
-    /// shared tick, faster while the glow is still moving.
-    fn pace(&mut self, lamp: Hsla, window: &mut Window, cx: &mut Context<Self>) {
-        let target = match self.hovered {
-            Some(_) => 1.,
-            None => 0.,
-        };
-        self.glow += (target - self.glow) * EASE;
-        if self.hovered.is_some() {
-            self.lamp = mix(self.lamp, lamp, EASE);
-        }
-        let fading = (target - self.glow).abs() > SETTLED;
-        if self.pacing.is_some() {
-            return;
-        }
-        let ticks = match fading {
-            true => FADE_TICKS,
-            false => DRIFT_TICKS,
-        };
-        let timer = crate::shared::animation::next(ticks, cx);
-        let handle = window.window_handle();
-        self.pacing = Some(cx.spawn(async move |this, cx| {
-            timer.await;
-            if this
-                .update(cx, |this, cx| {
-                    this.pacing = None;
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
-            handle
-                .update(cx, |_, window, _| window.on_next_frame(|_, _| {}))
-                .ok();
-        }));
+        self.backdrop
+            .update(cx, |backdrop, cx| backdrop.hover(slug, inside, window, cx));
     }
 
     /// The Sonora icon, the welcome and the line under it saying what the screen is waiting on.
@@ -436,13 +506,15 @@ impl LoginView {
     ) -> impl IntoElement {
         let theme = *cx.theme();
         let pending = self.session.read(cx).is_pending();
-        let info = self
+        let (web_sign_in, methods) = self
             .session
             .read(cx)
             .providers()
-            .find(|info| info.slug == slug);
-        let web_sign_in = info.as_ref().is_some_and(|info| info.web_sign_in);
-        let buttons = SignIn::offered(&info.map(|info| info.options).unwrap_or_default(), false)
+            .iter()
+            .find(|info| info.slug == slug)
+            .map(|info| (info.web_sign_in, SignIn::offered(&info.options, false)))
+            .unwrap_or_default();
+        let buttons = methods
             .into_iter()
             .flat_map(|method| {
                 self.method_buttons(slug, provider, method, web_sign_in, pending, cx)
@@ -598,9 +670,9 @@ impl Render for LoginView {
         let mut providers: Vec<ProviderInfo> = Vec::new();
         for info in self.session.read(cx).providers() {
             match providers.iter().position(|shown| shown.kind == info.kind) {
-                Some(at) if info.pending || info.error.is_some() => providers[at] = info,
+                Some(at) if info.pending || info.error.is_some() => providers[at] = info.clone(),
                 Some(_) => {}
-                None => providers.push(info),
+                None => providers.push(info.clone()),
             }
         }
         let manual_secret = self.manual_secret.filter(|_| {
@@ -659,22 +731,6 @@ impl Render for LoginView {
 
         let theme = *cx.theme();
         let asking = self.usage.read(cx).asking();
-        let lamp = match self.hovered {
-            Some(slug) => ProviderMark::of(slug).brand(cx),
-            None => self.lamp,
-        };
-        let animates = ui::motion::animates(cx);
-        match animates {
-            true => self.pace(lamp, window, cx),
-            false => {
-                self.glow = f32::from(u8::from(self.hovered.is_some()));
-                self.lamp = lamp;
-            }
-        }
-        let time = match animates {
-            true => self.started.elapsed().as_secs_f32(),
-            false => 0.,
-        };
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
@@ -712,23 +768,13 @@ impl Render for LoginView {
             .child(div().flex_none().child(self.divider(cx)))
             .child(div().flex_none().child(self.offline(pending, cx)));
 
-        let backdrop = Lattice::new(POOLS.map(|(h, s, l, a)| hsla(h, s, l, a)))
-            .stage(Hsla {
-                a: 1.,
-                ..theme.background
-            })
-            .lamp(self.lamp)
-            .glow(self.glow_at, self.glow)
-            .time(time)
-            .when_some(radius, |this, radius| this.corner_radius(radius));
-
         div()
             .id("login")
             .relative()
             .size_full()
             .overflow_hidden()
             .when_some(radius, |this, radius| this.rounded(radius))
-            .child(div().absolute().inset_0().child(backdrop))
+            .child(div().absolute().inset_0().child(self.backdrop.clone()))
             // The card never runs past the window: it shrinks to fit, and its provider list scrolls.
             .child(
                 div()

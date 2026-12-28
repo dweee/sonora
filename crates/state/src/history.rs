@@ -37,6 +37,24 @@ struct Removal {
     rows: Vec<Row>,
 }
 
+/// A serialized write to the play log: either a recorded play or an edit, kept on one queue so
+/// recording a play can never race removing or clearing history.
+enum Write {
+    Save {
+        scope: String,
+        provider: String,
+        track: Box<Track>,
+        played_at: i64,
+    },
+    Edit(Edit),
+}
+
+/// The outcome of one queued [`Write`].
+enum Done {
+    Saved(Result<()>),
+    Applied(Applied),
+}
+
 pub struct History {
     session: Entity<Session>,
     playback: Entity<Playback>,
@@ -51,8 +69,8 @@ pub struct History {
     paging: Option<Paging>,
     /// Reads the next page of the provider's own history.
     reading: Option<Task<()>>,
-    /// Edits waiting for the batch under way to finish.
-    edits: Vec<Edit>,
+    /// Writes waiting for the batch under way to finish.
+    edits: Vec<Write>,
     writing: Option<Task<()>>,
     /// Plays removed since the Removed toast went up, which its Undo puts back.
     removals: Vec<Removal>,
@@ -233,10 +251,10 @@ impl History {
         self.pending.retain(|held| !same(held));
         cx.notify();
         self.write(
-            Edit::Remove {
+            Write::Edit(Edit::Remove {
                 scope,
                 track: Box::new(track),
-            },
+            }),
             cx,
         );
     }
@@ -246,18 +264,18 @@ impl History {
             return;
         };
         self.reset(cx);
-        self.write(Edit::Wipe(scope), cx);
+        self.write(Write::Edit(Edit::Wipe(scope)), cx);
     }
 
-    /// Queues an edit, and starts a batch unless one is under way.
-    fn write(&mut self, edit: Edit, cx: &mut Context<Self>) {
+    /// Queues a write, and starts a batch unless one is under way.
+    fn write(&mut self, edit: Write, cx: &mut Context<Self>) {
         self.edits.push(edit);
         if self.writing.is_none() {
             self.flush(cx);
         }
     }
 
-    /// Runs every queued edit as one batch, then the edits queued meanwhile.
+    /// Runs every queued write as one batch, then the writes queued meanwhile.
     fn flush(&mut self, cx: &mut Context<Self>) {
         let edits = std::mem::take(&mut self.edits);
         if edits.is_empty() {
@@ -272,7 +290,15 @@ impl History {
                 .spawn_blocking(move || {
                     edits
                         .into_iter()
-                        .map(|edit| store.apply(edit))
+                        .map(|write| match write {
+                            Write::Save {
+                                scope,
+                                provider,
+                                track,
+                                played_at,
+                            } => Done::Saved(store.save(&scope, &provider, &track, played_at)),
+                            Write::Edit(edit) => Done::Applied(store.apply(edit)),
+                        })
                         .collect::<Vec<_>>()
                 })
                 .await;
@@ -289,10 +315,18 @@ impl History {
 
     /// Takes in a finished batch. Removals offer an undo, and a removal that failed puts its
     /// play back, unless the list was reset since the batch started.
-    fn applied(&mut self, applied: Vec<Applied>, era: u64, cx: &mut Context<Self>) {
+    fn applied(&mut self, applied: Vec<Done>, era: u64, cx: &mut Context<Self>) {
         let current = era == self.era;
         let mut removed = Vec::new();
         for done in applied {
+            let done = match done {
+                Done::Saved(Ok(())) => continue,
+                Done::Saved(Err(error)) => {
+                    log::warn!("history: cannot save a play: {error:#}");
+                    continue;
+                }
+                Done::Applied(done) => done,
+            };
             match done {
                 Applied::Removed {
                     scope,
@@ -371,7 +405,7 @@ impl History {
         }
         cx.notify();
         if !rows.is_empty() {
-            self.write(Edit::Restore(rows), cx);
+            self.write(Write::Edit(Edit::Restore(rows)), cx);
         }
     }
 
@@ -530,19 +564,15 @@ impl History {
 
         self.report(&track_id, cx);
 
-        let store = self.store.clone();
-        let provider = provider.to_owned();
-        self.io.spawn(async move {
-            let saved = tokio::task::spawn_blocking(move || {
-                store.save(&scope, &provider, &track, played_at)
-            })
-            .await;
-            match saved {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => log::warn!("history: cannot save a play: {error:#}"),
-                Err(error) => log::warn!("history: save task failed: {error}"),
-            }
-        });
+        self.write(
+            Write::Save {
+                scope,
+                provider: provider.to_owned(),
+                track: Box::new(track),
+                played_at,
+            },
+            cx,
+        );
     }
 
     /// Reports the play to the provider that owns the track, fire-and-forget. A failure is

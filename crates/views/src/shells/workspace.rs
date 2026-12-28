@@ -178,6 +178,12 @@ impl Workspace {
         self.focus.clone()
     }
 
+    /// Tells the workspace whether it is currently shown rather than covered by fullscreen.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.sidebar_right
+            .update(cx, |panel, cx| panel.set_shown(shown, cx));
+    }
+
     pub fn toggle_sidebar(&self, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |sidebar, cx| sidebar.toggle(cx));
     }
