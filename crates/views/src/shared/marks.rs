@@ -13,8 +13,9 @@ const SUBSONIC: u32 = 0xffa31a;
 const JELLYFIN: u32 = 0x00a4dc;
 const PLEX: u32 = 0xe5a00d;
 const SOUNDCLOUD: u32 = 0xff5500;
-/// Tidal's mark has no colour of its own, so a disc under it takes Tidal's black.
-const TIDAL_DISC: u32 = 0x000000;
+/// Tidal's and Qobuz's marks have no colour of their own, so a disc under them takes the black
+/// both services draw them on.
+const BLACK_DISC: u32 = 0x000000;
 /// The brand colours of the scrobbling services' marks. ListenBrainz's mark is navy and orange
 /// and Libre.fm's orange with a red dot, so each takes the colour that holds on a dark page.
 const LASTFM: u32 = 0xd51007;
@@ -33,6 +34,7 @@ pub(crate) enum ProviderMark {
     Deezer,
     Apple,
     Tidal,
+    Qobuz,
     Jellyfin,
     SoundCloud,
     /// A provider without a mark of its own, local files among them.
@@ -61,6 +63,7 @@ impl ProviderMark {
             "deezer" => Self::Deezer,
             "apple" => Self::Apple,
             "tidal" => Self::Tidal,
+            "qobuz" => Self::Qobuz,
             "jellyfin" => Self::Jellyfin,
             "soundcloud" => Self::SoundCloud,
             _ => Self::Other,
@@ -76,14 +79,15 @@ impl ProviderMark {
             Self::Deezer => "icons/deezer.svg",
             Self::Apple => "icons/applemusic.svg",
             Self::Tidal => "icons/tidal.svg",
+            Self::Qobuz => "icons/qobuz.svg",
             Self::Jellyfin => "icons/jellyfin.svg",
             Self::SoundCloud => "icons/soundcloud.svg",
             Self::Other => "icons/music.svg",
         }
     }
 
-    /// The brand colour of the mark. Tidal's mark is plain black or white, so it takes the
-    /// foreground, as does any provider without a colour of its own.
+    /// The brand colour of the mark. Tidal's and Qobuz's marks are plain black or white, so they
+    /// take the foreground, as does any provider without a colour of its own.
     pub(crate) fn brand(self, cx: &App) -> Hsla {
         match self {
             Self::Spotify => rgb(SPOTIFY).into(),
@@ -94,15 +98,15 @@ impl ProviderMark {
             Self::Jellyfin => rgb(JELLYFIN).into(),
             Self::Plex => rgb(PLEX).into(),
             Self::SoundCloud => rgb(SOUNDCLOUD).into(),
-            Self::Tidal | Self::Other => cx.theme().foreground,
+            Self::Tidal | Self::Qobuz | Self::Other => cx.theme().foreground,
         }
     }
 
-    /// The colour of a round badge under the mark drawn in white. Tidal's black stands in for the
-    /// foreground its plain mark takes elsewhere.
+    /// The colour of a round badge under the mark drawn in white. Black stands in for the
+    /// foreground a plain mark takes elsewhere.
     pub(crate) fn disc(self, cx: &App) -> Hsla {
         match self {
-            Self::Tidal => rgb(TIDAL_DISC).into(),
+            Self::Tidal | Self::Qobuz => rgb(BLACK_DISC).into(),
             _ => self.brand(cx),
         }
     }

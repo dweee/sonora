@@ -28,25 +28,23 @@ pub(crate) async fn discover(http: &reqwest::Client, player: &str) -> Result<App
     read_bundle(&bundle(http, player).await?)
 }
 
-/// Reads the callback parameter from the same player release as the app id.
-/// It is used once and never included in the stored account.
-pub(crate) async fn browser_app(http: &reqwest::Client) -> Result<(App, String)> {
-    let source = bundle(http, PLAYER).await?;
-    let key = between(&source, r#".authenticate({privateKey:""#, "\"")
-        .filter(|key| !key.is_empty())
-        .context("cannot read the qobuz callback configuration")?;
-    Ok((read_bundle(&source)?, key.to_owned()))
+/// The pair with the key the player redeems its sign-in's one-time code with, all read from one
+/// release of the script. That key is only needed while signing in, so it is never stored.
+pub(crate) async fn for_sign_in(http: &reqwest::Client, player: &str) -> Result<(App, String)> {
+    let bundle = bundle(http, player.trim_end_matches('/')).await?;
+    let key = callback_key(&bundle).context("no callback key in the qobuz web player")?;
+    Ok((read_bundle(&bundle)?, key.to_owned()))
 }
 
+/// The player's whole script, found through its sign-in page.
 async fn bundle(http: &reqwest::Client, player: &str) -> Result<String> {
     let page = fetch(http, &format!("{player}/login"))
         .await
         .context("cannot load the qobuz web player")?;
     let script = script_path(&page).context("the qobuz web player names no script")?;
-    let bundle = fetch(http, &format!("{player}{script}"))
+    fetch(http, &format!("{player}{script}"))
         .await
-        .context("cannot load the qobuz web player's script")?;
-    Ok(bundle)
+        .context("cannot load the qobuz web player's script")
 }
 
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
@@ -69,6 +67,11 @@ fn script_path(page: &str) -> Option<&str> {
         let path = &rest[..end];
         path.ends_with("/bundle.js").then_some(path)
     })
+}
+
+/// The key the player passes to its own sign-in callback.
+fn callback_key(bundle: &str) -> Option<&str> {
+    between(bundle, ".authenticate({privateKey:\"", "\"").filter(|key| !key.is_empty())
 }
 
 /// The application id of the production configuration and the signing key the player builds
@@ -173,6 +176,15 @@ mod tests {
         let page = r#"<link href="/resources/8.1.0-b001/app.css"><script src="/resources/8.1.0-b001/bundle.js"></script>"#;
         assert_eq!(script_path(page), Some("/resources/8.1.0-b001/bundle.js"));
         assert_eq!(script_path("<html></html>"), None);
+    }
+
+    #[test]
+    fn reads_the_key_the_callback_is_redeemed_with() {
+        let bundle =
+            r#"a.authenticate=function(){};b=n.authenticate({privateKey:"fixture",code:t})"#;
+        assert_eq!(callback_key(bundle), Some("fixture"));
+        assert_eq!(callback_key(r#"n.authenticate({privateKey:""})"#), None);
+        assert_eq!(callback_key("n.authenticate(t)"), None);
     }
 
     #[test]

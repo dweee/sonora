@@ -1,6 +1,6 @@
 //! The Qobuz sign-in kept between launches: the account's token and the web player's
-//! application id and signing key it was issued under. The password typed at sign-in is hashed
-//! for the one login request and never kept.
+//! application id and signing key it was issued under. The password is only ever typed on Qobuz's
+//! own page.
 
 use std::fmt;
 use std::path::PathBuf;

@@ -6081,6 +6081,7 @@ checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
 name = "qobuz"
 version = "0.55.2"
 dependencies = [
+ "agent",
  "anyhow",
  "async-trait",
  "base64 0.23.1",
@@ -6090,7 +6091,9 @@ dependencies = [
  "log",
  "md-5",
  "music",
+ "open",
  "reqwest 0.13.5",
+ "ring",
  "rodio",
  "rustls",
  "serde",

@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::app;
 use crate::auth::{self, App, Credentials};
+use crate::wire;
 
 /// Where the api lives.
 pub(crate) const BASE: &str = "https://www.qobuz.com/api.json/0.2/";
@@ -22,9 +23,9 @@ pub(crate) const BASE: &str = "https://www.qobuz.com/api.json/0.2/";
 /// The most rows one page of a listing asks for, which is as many as Qobuz hands out at once.
 pub(crate) const PAGE: usize = 500;
 
-/// The most rows a listing reads before it stops, so a server repeating itself cannot keep a
-/// library loading forever.
-const MOST_ROWS: usize = 100_000;
+/// The most rows a listing may hold, more than any library does. A server that never sends its last
+/// page would otherwise be read for ever.
+const MOST_ENTRIES: usize = 2_000_000;
 
 /// How long after reading the web player's key again Sonora waits before it reads it once more,
 /// so a key Qobuz refuses for another reason does not fetch the player on every request.
@@ -33,6 +34,12 @@ const ROTATION_PAUSE: Duration = Duration::from_secs(60);
 /// How long one api request may take before it is given up on.
 const TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT: Duration = Duration::from_secs(10);
+
+/// The page that sells a plan streaming full tracks, for a listener whose account has none.
+pub(crate) const UPGRADE: &str = "https://www.qobuz.com/discover-offers";
+
+/// The restriction Qobuz names when the account's plan streams no full tracks.
+pub(crate) const NO_PLAN: &str = "UserUncredentialed";
 
 /// Qobuz refused the account's token, so the listener has to sign in again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,27 +54,16 @@ pub(crate) struct Missing;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Unsigned;
 
-/// Qobuz did not take the email and password typed at sign-in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WrongPassword;
-
 /// Qobuz answered with a server error, which is Qobuz being down rather than anything wrong
 /// with the request, so the app tries again later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Down;
 
-/// The page that sells a plan streaming full tracks, for a listener whose account has none.
-pub(crate) const UPGRADE: &str = "https://www.qobuz.com/discover-offers";
-
-/// The restriction Qobuz names when the account's plan streams no full tracks.
-pub(crate) const NO_PLAN: &str = "UserUncredentialed";
-
 /// The transport every Qobuz call goes through, shared by the catalog and the player.
 pub(crate) struct Api {
     pub http: reqwest::Client,
     base: String,
-    /// The application pair the session signs with, swapped when Qobuz stops taking it.
-    app: Mutex<App>,
+    app: Mutex<Held>,
     /// When the key was last read from the web player, which paces reading it again.
     rotated: Mutex<Option<Instant>>,
     /// Held while the web player's key is read, so requests refused together wait for the one
@@ -75,9 +71,6 @@ pub(crate) struct Api {
     rotating: tokio::sync::Mutex<()>,
     /// Where the web player is read from.
     player: String,
-    /// A fresh application pair installed but not yet written back, which is written once a
-    /// request has gone through with it.
-    unsaved: AtomicBool,
     /// Whether Qobuz has refused the token, after which the session is dead.
     expired: AtomicBool,
     token: String,
@@ -85,6 +78,51 @@ pub(crate) struct Api {
     /// Whether a fresh application pair is written back to the stored sign-in. Only a session
     /// that was stored writes, so a session under test never touches the listener's files.
     persist: bool,
+}
+
+/// The application pair a session signs with, swapped when Qobuz stops taking it.
+struct Held {
+    app: App,
+    /// Whether the pair was read since the sign-in was stored. It is written back once a request
+    /// has gone through with it.
+    unsaved: bool,
+}
+
+/// The rows of one page and how many the whole listing holds, when Qobuz says.
+pub(crate) struct Rows {
+    pub items: Vec<Value>,
+    pub total: Option<usize>,
+}
+
+/// Walks a paged listing a page at a time. It stops at the listing's total, or at a short page
+/// when there is no total. A listing that repeats a page, as a server that ignores the offset
+/// answers, or passes `MOST_ENTRIES` fails, since what came of it is not the whole.
+#[derive(Default)]
+pub(crate) struct Pager {
+    /// How many rows were taken, which is the offset of the next page.
+    pub offset: usize,
+    /// What names each row of the last page, which a repeated page holds again.
+    last: Vec<Mark>,
+}
+
+/// What [`Pager::take`] kept of one page.
+pub(crate) struct Taken {
+    pub items: Vec<Value>,
+    pub total: Option<usize>,
+    /// Whether to ask for the page after it.
+    pub more: bool,
+}
+
+/// The id of a row, and of its entry in a playlist, which may hold one track many times.
+type Mark = (Option<String>, Option<String>);
+
+/// What a request carries and how.
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    Query(&'a [(&'a str, String)]),
+    Signed(&'a [(&'a str, String)]),
+    Form(&'a [(&'a str, String)]),
+    Json(&'a Value),
 }
 
 impl Api {
@@ -97,11 +135,13 @@ impl Api {
         Self {
             http,
             base: base.to_owned(),
-            app: Mutex::new(credentials.app),
+            app: Mutex::new(Held {
+                app: credentials.app,
+                unsaved: false,
+            }),
             rotated: Mutex::new(None),
             rotating: tokio::sync::Mutex::new(()),
             player: app::PLAYER.to_owned(),
-            unsaved: AtomicBool::new(false),
             expired: AtomicBool::new(false),
             token: credentials.token,
             user_id: credentials.user_id,
@@ -126,7 +166,7 @@ impl Api {
     }
 
     fn app(&self) -> App {
-        lock(&self.app).clone()
+        lock(&self.app).app.clone()
     }
 
     /// What the session would store now, with whichever application pair it signs with.
@@ -161,34 +201,42 @@ impl Api {
     /// Sends one request, and once more with a fresh application pair when Qobuz refuses the
     /// one held and the web player has since moved on to another.
     async fn call(&self, endpoint: &str, payload: Payload<'_>) -> Result<Value> {
-        let app = self.app();
-        let answered = match self.send(endpoint, payload, &app).await {
-            Err(error) if error.is::<Unsigned>() && self.rotate(&app).await => {
-                let app = self.app();
-                let retried = self.send(endpoint, payload, &app).await;
-                if retried.is_ok() {
-                    self.keep_app();
-                }
-                retried
-            }
-            answered => answered,
-        };
-        if answered.as_ref().is_err_and(|error| error.is::<Expired>()) {
-            self.expired.store(true, Ordering::Relaxed);
+        let mut app = self.app();
+        let mut answered = self.send(endpoint, payload, &app).await;
+        if answered.as_ref().is_err_and(|error| error.is::<Unsigned>()) && self.rotate(&app).await {
+            app = self.app();
+            answered = self.send(endpoint, payload, &app).await;
+        }
+        match &answered {
+            Ok(_) => self.keep_app(&app),
+            Err(error) if error.is::<Expired>() => self.expired.store(true, Ordering::Relaxed),
+            Err(_) => {}
         }
         answered
     }
 
-    /// Writes a fresh application pair back once Qobuz has taken it, and only over this
-    /// session's own sign-in, so a session the listener has since signed out of, or replaced
-    /// with another sign-in, writes nothing back.
-    fn keep_app(&self) {
-        if !self.unsaved.swap(false, Ordering::Relaxed) || !self.persist {
-            return;
+    /// Writes a fresh application pair back once Qobuz has taken a request made with it, `app`,
+    /// and only over this session's own sign-in, so a session the listener has since signed out
+    /// of, or replaced with another sign-in, writes nothing back. The write happens off the
+    /// runtime and is tried once, since a pair that was not kept is only read again.
+    fn keep_app(&self, app: &App) {
+        {
+            let mut held = lock(&self.app);
+            if !held.unsaved || held.app != *app || !self.persist {
+                return;
+            }
+            held.unsaved = false;
         }
-        if let Err(error) = auth::replace(&self.token, &self.credentials()) {
-            log::warn!("qobuz: cannot keep the fresh application key: {error:#}");
-        }
+        let credentials = Credentials {
+            app: app.clone(),
+            token: self.token.clone(),
+            user_id: self.user_id.clone(),
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = auth::replace(&credentials.token, &credentials) {
+                log::warn!("qobuz: cannot keep the fresh application key: {error:#}");
+            }
+        });
     }
 
     async fn send(&self, endpoint: &str, payload: Payload<'_>, app: &App) -> Result<Value> {
@@ -210,7 +258,7 @@ impl Api {
                 .request(reqwest::Method::POST, endpoint, app)
                 .json(body),
         };
-        answer(request.send().await).await
+        read(request.send().await).await
     }
 
     fn request(
@@ -256,38 +304,46 @@ impl Api {
         if fresh == *refused {
             return false;
         }
-        *lock(&self.app) = fresh;
-        self.unsaved.store(true, Ordering::Relaxed);
+        *lock(&self.app) = Held {
+            app: fresh,
+            unsaved: true,
+        };
         true
     }
 
-    /// Every row of a paged listing, `key` naming the listing in each answer, such as `tracks`
-    /// in `{"tracks": {"items": [...], "total": 120}}`.
-    pub async fn all(
+    /// Every row of a paged listing that `read` makes something of, `key` naming the listing in
+    /// each answer, such as `tracks` in `{"tracks": {"items": [...], "total": 120}}`.
+    pub async fn all<T: Send>(
         &self,
         endpoint: &str,
         key: &str,
         query: &[(&str, String)],
-    ) -> Result<Vec<Value>> {
-        Ok(self.listing(endpoint, key, query).await?.1)
+        read: impl Fn(&Value) -> Option<T> + Send + Sync,
+    ) -> Result<Vec<T>> {
+        let (_, rows) = self
+            .listing(endpoint, key, query, |_, row| read(row))
+            .await?;
+        Ok(rows)
     }
 
     /// Every row of a paged listing, with the first answer it came in, since an item's own page
-    /// such as `album/get` carries the item beside its rows.
-    pub async fn listing(
+    /// such as `album/get` carries the item beside its rows. `read` is given that answer, without
+    /// its rows, and one row, and each page is read before the next is asked for.
+    pub async fn listing<T: Send>(
         &self,
         endpoint: &str,
         key: &str,
         query: &[(&str, String)],
-    ) -> Result<(Value, Vec<Value>)> {
+        read: impl Fn(&Value, &Value) -> Option<T> + Send + Sync,
+    ) -> Result<(Value, Vec<T>)> {
         let mut pager = Pager::default();
         let mut header = None;
         let mut rows = Vec::new();
         loop {
             let (answer, page) = self.page(endpoint, key, query, pager.offset).await?;
-            let taken = pager.take(page);
-            header.get_or_insert(answer);
-            rows.extend(taken.items);
+            let taken = pager.take(page)?;
+            let header = &*header.get_or_insert(answer);
+            rows.extend(taken.items.iter().filter_map(|row| read(header, row)));
             if !taken.more {
                 break;
             }
@@ -295,8 +351,7 @@ impl Api {
         Ok((header.unwrap_or_default(), rows))
     }
 
-    /// One page of a listing from row `offset` on, with the whole answer it came in, since an
-    /// item's own page such as `playlist/get` carries the item beside its rows.
+    /// One page of a listing from row `offset` on, with the rest of the answer it came in.
     pub async fn page(
         &self,
         endpoint: &str,
@@ -307,25 +362,24 @@ impl Api {
         let mut query = query.to_vec();
         query.push(("limit", PAGE.to_string()));
         query.push(("offset", offset.to_string()));
-        let answer = self.get(endpoint, &query).await?;
-        let rows = Rows::of(&answer, key);
+        let mut answer = self.get(endpoint, &query).await?;
+        let rows = Rows::of(&mut answer, key);
         Ok((answer, rows))
     }
 }
 
-/// The rows of one page and how many the whole listing holds, when Qobuz says.
-pub(crate) struct Rows {
-    pub items: Vec<Value>,
-    pub total: Option<usize>,
-}
-
 impl Rows {
-    fn of(answer: &Value, key: &str) -> Self {
-        let listing = &answer[key];
-        Self {
-            items: listing["items"].as_array().cloned().unwrap_or_default(),
-            total: listing["total"].as_u64().map(|total| total as usize),
-        }
+    /// Takes the rows of the listing `key` out of `answer`.
+    fn of(answer: &mut Value, key: &str) -> Self {
+        let (_, total) = wire::page(answer, key);
+        let items = answer
+            .get_mut(key)
+            .and_then(|listing| listing.get_mut("items"));
+        let items = match items.map(Value::take) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        Self { items, total }
     }
 
     /// Whether another page follows this one, which started after `before` rows. Without a
@@ -338,53 +392,22 @@ impl Rows {
     }
 }
 
-/// Walks a paged listing a page at a time. It stops at the listing's total, at a short page
-/// when there is no total, at a page that repeats the one before, as a server that ignores the
-/// offset answers, and at `MOST_ROWS`.
-#[derive(Default)]
-pub(crate) struct Pager {
-    /// How many rows were taken, which is the offset of the next page.
-    pub offset: usize,
-    /// The rows of the last page, which a repeated page holds again.
-    last: Vec<Value>,
-}
-
-/// What [`Pager::take`] kept of one page.
-pub(crate) struct Taken {
-    pub items: Vec<Value>,
-    pub total: Option<usize>,
-    /// Whether to ask for the page after it.
-    pub more: bool,
-}
-
 impl Pager {
-    pub fn take(&mut self, page: Rows) -> Taken {
-        if !page.items.is_empty() && page.items == self.last {
-            log::warn!("qobuz: a listing repeated its page at row {}", self.offset);
-            return Taken {
-                items: Vec::new(),
-                total: page.total,
-                more: false,
-            };
-        }
-        let more = !page.items.is_empty() && page.more(self.offset);
+    pub fn take(&mut self, page: Rows) -> Result<Taken> {
+        let marks: Vec<Mark> = page.items.iter().map(mark).collect();
+        let repeated = !marks.is_empty() && marks == self.last;
+        let more = !marks.is_empty() && page.more(self.offset);
         self.offset += page.items.len();
-        self.last.clone_from(&page.items);
-        Taken {
-            more: more && self.offset < MOST_ROWS,
+        if repeated || (more && self.offset >= MOST_ENTRIES) {
+            return Err(anyhow!("the server's listing does not end"));
+        }
+        self.last = marks;
+        Ok(Taken {
+            more,
             total: page.total,
             items: page.items,
-        }
+        })
     }
-}
-
-/// What a request carries and how.
-#[derive(Clone, Copy)]
-enum Payload<'a> {
-    Query(&'a [(&'a str, String)]),
-    Signed(&'a [(&'a str, String)]),
-    Form(&'a [(&'a str, String)]),
-    Json(&'a Value),
 }
 
 impl fmt::Display for Expired {
@@ -411,14 +434,6 @@ impl fmt::Display for Unsigned {
 
 impl std::error::Error for Unsigned {}
 
-impl fmt::Display for WrongPassword {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("qobuz did not accept that email and password")
-    }
-}
-
-impl std::error::Error for WrongPassword {}
-
 impl fmt::Display for Down {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("qobuz is not answering for now")
@@ -427,7 +442,8 @@ impl fmt::Display for Down {
 
 impl std::error::Error for Down {}
 
-/// Redeems the browser's one-time code. Only the returned session goes into the vault.
+/// Trades the one-time code the browser came back with for the account's token. `key` is what the
+/// web player redeems its own codes with.
 pub(crate) async fn exchange(
     http: &reqwest::Client,
     base: &str,
@@ -440,13 +456,13 @@ pub(crate) async fn exchange(
         .timeout(TIMEOUT)
         .header("X-App-Id", &app.id)
         .query(&[("code", code), ("private_key", key)]);
-    let value = answer(request.send().await).await?;
+    let value = read(request.send().await).await?;
     let token = value["token"]
         .as_str()
         .filter(|token| !token.is_empty())
-        .context("qobuz returned no browser session")?
+        .context("qobuz signed in without a token")?
         .to_owned();
-    let user_id = crate::wire::id(&value["user_id"]).context("qobuz returned no account id")?;
+    let user_id = wire::id(&value["user_id"]).context("qobuz signed in without an account")?;
     Ok(Credentials {
         app,
         token,
@@ -454,68 +470,36 @@ pub(crate) async fn exchange(
     })
 }
 
-/// Logs in with an email or username and a password, which goes out hashed the way Qobuz's own
-/// players send it, in the body rather than the url. Answers the token and the user record.
-pub(crate) async fn login(
-    http: &reqwest::Client,
-    base: &str,
-    app: &App,
-    username: &str,
-    password: &str,
-) -> Result<(String, Value)> {
-    let hashed = hex(&Md5::digest(password.as_bytes()));
-    let request = http
-        .post(format!("{base}user/login"))
-        .timeout(TIMEOUT)
-        .header("X-App-Id", &app.id)
-        .form(&[
-            ("username", username),
-            ("password", hashed.as_str()),
-            ("app_id", app.id.as_str()),
-            ("device_manufacturer_id", "sonora"),
-        ]);
-    let answer = match answer(request.send().await).await {
-        Err(error) if error.is::<Expired>() => {
-            return Err(anyhow!(
-                "qobuz refused direct login without confirming a password error"
-            ));
-        }
-        answered => answered?,
-    };
-    let token = answer["user_auth_token"]
-        .as_str()
-        .filter(|token| !token.is_empty())
-        .context("qobuz signed in without a token")?
-        .to_owned();
-    Ok((token, answer["user"].clone()))
-}
-
 /// The http client every api request goes through. It follows no redirect, since the token
 /// rides in a header a redirect to another host would hand over.
 pub(crate) fn http() -> Result<reqwest::Client> {
     music::tls::preconfigure(reqwest::Client::builder())
-        .user_agent(concat!(
-            "Sonora/",
-            env!("CARGO_PKG_VERSION"),
-            " (Qobuz client)"
-        ))
+        .user_agent(agent::named())
         .connect_timeout(CONNECT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("cannot build the qobuz http client")
 }
 
+fn mark(row: &Value) -> Mark {
+    (wire::id(&row["id"]), wire::id(&row["playlist_track_id"]))
+}
+
 /// Reads an answer, turning Qobuz's refusals into errors a caller can tell apart. Qobuz's own
 /// message goes neither into the error nor into the log, since it can echo the request.
-async fn answer(sent: reqwest::Result<reqwest::Response>) -> Result<Value> {
+async fn read(sent: reqwest::Result<reqwest::Response>) -> Result<Value> {
     let response = sent
         .map_err(reqwest::Error::without_url)
         .context("cannot reach qobuz")?;
     let status = response.status();
     let body = match response.bytes().await {
         Ok(body) => body,
-        Err(_) if status.is_server_error() => return Err(anyhow!(Down)),
-        Err(error) => return Err(error.without_url()).context("cannot read qobuz's answer"),
+        // the status says enough of a refusal whose body never arrived
+        Err(error) => {
+            return Err(refusal(status, &Value::Null).unwrap_or_else(|| {
+                anyhow!(error.without_url()).context("cannot read qobuz's answer")
+            }));
+        }
     };
     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if let Some(error) = refusal(status, &value) {
@@ -543,7 +527,14 @@ fn refusal(status: StatusCode, body: &Value) -> Option<anyhow::Error> {
         .to_ascii_lowercase();
     log::debug!("qobuz: refused with {status}, code {code}");
     let says = |words: &[&str]| words.iter().any(|word| message.contains(word));
-    let signature = says(&["request_sig", "signature", "app_id", "app secret"]);
+    let signature = says(&[
+        "request_sig",
+        "signature",
+        "app_id",
+        "app id",
+        "application id",
+        "app secret",
+    ]);
     let unstreamable = says(&[
         "not streamable",
         "not available",
@@ -560,19 +551,11 @@ fn refusal(status: StatusCode, body: &Value) -> Option<anyhow::Error> {
         (500..=599, _) | (_, 500..=599) => anyhow!(Down),
         (429, _) | (_, 429) => anyhow!(music::Throttled),
         _ if unplanned => anyhow!(music::Unsubscribed { upgrade: UPGRADE }),
-        _ if says(&["invalid app_id", "invalid app id", "invalid application id"]) => {
-            anyhow!(Unsigned)
-        }
-        _ if says(&[
-            "invalid username/email and password",
-            "invalid username or password",
-        ]) =>
-        {
-            anyhow!(WrongPassword)
-        }
-        (401, _) | (_, 401) => anyhow!(Expired),
-        _ if signature => anyhow!(Unsigned),
+        // Qobuz answers 401 to a bad token and a bad key alike, and only its words tell them
+        // apart. A refusal that names neither is taken for the token.
         _ if says(&["auth token", "authentication"]) => anyhow!(Expired),
+        _ if signature => anyhow!(Unsigned),
+        (401, _) | (_, 401) => anyhow!(Expired),
         (404, _) | (_, 404) => anyhow!(Missing),
         (403, _) | (_, 403) if unstreamable => anyhow!(Missing),
         _ => anyhow!("qobuz refused the request with {status}, code {code}"),
@@ -775,6 +758,9 @@ pub(crate) mod tests {
         assert!(
             refused(404, json!({"message": "No result matching given argument"})).is::<Missing>()
         );
+        assert!(refused(401, json!({"message": "Invalid app_id"})).is::<Unsigned>());
+        assert!(refused(401, json!({"message": "Invalid request signature"})).is::<Unsigned>());
+        assert!(refused(401, Value::Null).is::<Expired>());
         assert!(refused(429, Value::Null).is::<music::Throttled>());
         assert!(refusal(StatusCode::OK, &json!({"status": "success"})).is_none());
     }
@@ -790,7 +776,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn browser_callback_uses_the_code_and_returns_the_account() {
+    async fn a_code_is_traded_for_the_account_it_belongs_to() {
         crypto();
         let server = Server::start(vec![(200, json!({"user_id": 57, "token": "session"}))]);
         let grant = exchange(
@@ -808,99 +794,6 @@ pub(crate) mod tests {
         assert!(sent[0].starts_with("GET /oauth/callback?"));
         assert_eq!(query(&sent[0])["code"], "one+use");
         assert_eq!(query(&sent[0])["private_key"], "fixture");
-    }
-
-    #[tokio::test]
-    async fn the_password_goes_out_hashed_in_the_body() {
-        crypto();
-        let server = Server::start(vec![(
-            200,
-            json!({"user_auth_token": "new-token", "user": {"id": 57, "display_name": "Me"}}),
-        )]);
-        let app = credentials().app;
-        let (token, user) = login(
-            &http().unwrap(),
-            &server.base,
-            &app,
-            "me+test@example.test",
-            "private-password",
-        )
-        .await
-        .unwrap();
-        assert_eq!(token, "new-token");
-        assert_eq!(user["id"], 57);
-        let sent = server.sent();
-        assert!(sent[0].starts_with("POST /user/login "));
-        let headers = sent[0]
-            .split_once("\r\n\r\n")
-            .unwrap()
-            .0
-            .to_ascii_lowercase();
-        assert!(headers.contains("user-agent: sonora/"));
-        assert!(headers.contains(&format!("x-app-id: {}", app.id)));
-        assert!(headers.contains("content-type: application/x-www-form-urlencoded"));
-        let hashed = hex(&Md5::digest(b"private-password"));
-        let body = sent[0].split_once("\r\n\r\n").unwrap().1;
-        assert_eq!(
-            body,
-            format!(
-                "username=me%2Btest%40example.test&password={hashed}&app_id={}&device_manufacturer_id=sonora",
-                app.id
-            )
-        );
-        assert!(!sent[0].contains("private-password"));
-        assert!(!sent[0].lines().next().unwrap().contains(&hashed));
-    }
-
-    #[tokio::test]
-    async fn an_invalid_app_id_is_not_a_password_failure() {
-        crypto();
-        let server = Server::start(vec![(401, json!({"message": "Invalid app_id"}))]);
-        let error = login(
-            &reqwest::Client::new(),
-            &server.base,
-            &credentials().app,
-            "me",
-            "test",
-        )
-        .await
-        .unwrap_err();
-        assert!(error.is::<Unsigned>());
-        assert!(!error.is::<WrongPassword>());
-    }
-
-    #[tokio::test]
-    async fn a_generic_login_refusal_does_not_blame_the_password() {
-        crypto();
-        let server = Server::start(vec![(
-            401,
-            json!({"message":"User authentication is required."}),
-        )]);
-        let error = login(
-            &http().unwrap(),
-            &server.base,
-            &credentials().app,
-            "me",
-            "test",
-        )
-        .await
-        .unwrap_err();
-        assert!(!error.is::<WrongPassword>());
-        assert!(!error.is::<Expired>());
-    }
-
-    #[tokio::test]
-    async fn a_refused_login_is_a_wrong_password() {
-        crypto();
-        let server = Server::start(vec![(
-            401,
-            json!({"status": "error", "code": 401, "message": "Invalid username/email and password combination."}),
-        )]);
-        let app = credentials().app;
-        let error = login(&reqwest::Client::new(), &server.base, &app, "me", "nope")
-            .await
-            .unwrap_err();
-        assert!(error.is::<WrongPassword>());
     }
 
     #[tokio::test]
@@ -947,7 +840,9 @@ pub(crate) mod tests {
         ]);
         let api = api(&server);
         let rows = api
-            .all("favorite/getUserFavorites", "tracks", &[])
+            .all("favorite/getUserFavorites", "tracks", &[], |row| {
+                wire::id(&row["id"])
+            })
             .await
             .unwrap();
         assert_eq!(rows.len(), 3);
@@ -1001,10 +896,27 @@ pub(crate) mod tests {
             ),
         ]);
         let rows = api(&server)
-            .all("playlist/get", "tracks", &[])
+            .all("playlist/get", "tracks", &[], |row| wire::id(&row["id"]))
             .await
             .unwrap();
         assert_eq!(rows.len(), 4);
+    }
+
+    /// A playlist can hold the same songs twice over, which is no repeated page.
+    #[tokio::test]
+    async fn a_playlist_with_the_same_songs_on_two_pages_is_whole() {
+        let page = |entries: [u32; 2]| {
+            json!({"tracks": {"total": 4, "items": [
+                {"id": 1, "playlist_track_id": entries[0]},
+                {"id": 2, "playlist_track_id": entries[1]},
+            ]}})
+        };
+        let server = Server::start(vec![(200, page([10, 11])), (200, page([12, 13]))]);
+        let rows = api(&server)
+            .all("playlist/get", "tracks", &[], |row| wire::id(&row["id"]))
+            .await
+            .unwrap();
+        assert_eq!(rows, ["1", "2", "1", "2"]);
     }
 
     #[tokio::test]
@@ -1029,11 +941,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeated_page_ends_the_listing() {
+    async fn a_listing_that_repeats_a_page_does_not_pass_for_a_whole_one() {
         let page = json!({"tracks": {"items": [{"id": 1}, {"id": 2}], "total": 5}});
         let server = Server::start(vec![(200, page.clone()), (200, page)]);
-        let rows = api(&server).all("album/get", "tracks", &[]).await.unwrap();
-        assert_eq!(rows.len(), 2);
+        let listed = api(&server)
+            .all("album/get", "tracks", &[], |row| wire::id(&row["id"]))
+            .await;
+        assert!(listed.is_err());
         assert_eq!(server.sent().len(), 2);
     }
 
@@ -1072,64 +986,5 @@ pub(crate) mod tests {
             signature("track/getFileUrl", &fields, &retried["request_ts"], key)
         );
         assert_eq!(api.credentials().app.id, "7654321");
-    }
-}
-
-#[cfg(test)]
-mod live {
-    use super::*;
-
-    /// Check the live player's configuration parser without submitting account details.
-    #[tokio::test]
-    #[ignore = "contacts the live Qobuz web player"]
-    async fn qobuz_discovery_probe() -> Result<()> {
-        tests::crypto();
-        app::discover(&http()?, app::PLAYER).await?;
-        Ok(())
-    }
-
-    /// Exercise the production login request in a terminal without reading or writing the vault.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    #[ignore = "interactive Qobuz account check, run with --ignored --nocapture"]
-    async fn qobuz_login_probe() -> Result<()> {
-        use std::process::{Command, Stdio};
-
-        tests::crypto();
-        let http = http()?;
-        let app = app::discover(&http, app::PLAYER).await?;
-        eprintln!("Qobuz app discovery succeeded. Enter your email:");
-        let mut email = String::new();
-        std::io::stdin().read_line(&mut email)?;
-        anyhow::ensure!(!email.trim().is_empty(), "missing email");
-        let prompt = Command::new("systemd-ask-password")
-            .args(["--timeout=120", "Qobuz password"])
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()?;
-        anyhow::ensure!(prompt.status.success(), "password prompt cancelled");
-        let input = std::str::from_utf8(&prompt.stdout)?;
-        let password = input.strip_suffix('\n').unwrap_or(input);
-        anyhow::ensure!(!password.is_empty(), "missing password");
-        let (token, user) = login(&http, BASE, &app, email.trim(), password).await?;
-        anyhow::ensure!(crate::wire::profile(&user).is_some(), "no account returned");
-        eprintln!("Qobuz accepted direct login. No session saved.");
-        let request = http
-            .get(format!("{BASE}catalog/search"))
-            .timeout(TIMEOUT)
-            .header("X-App-Id", &app.id)
-            .header("X-User-Auth-Token", token)
-            .query(&[("query", "Bach"), ("limit", "1")]);
-        let reply = answer(request.send().await)
-            .await
-            .context("authenticated search failed")?;
-        anyhow::ensure!(
-            reply["tracks"]["items"]
-                .as_array()
-                .is_some_and(|tracks| !tracks.is_empty()),
-            "no catalog tracks returned"
-        );
-        eprintln!("Authenticated catalog search succeeded.");
-        Ok(())
     }
 }
