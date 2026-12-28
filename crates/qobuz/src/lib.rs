@@ -5,7 +5,8 @@
 //! A stream is one FLAC or MP3 file, decoded by Sonora's own engine, so the equalizer,
 //! normalisation and the gapless join apply to Qobuz as to any other provider. Qobuz only
 //! streams full tracks to an account whose plan includes them; anything else is reported as
-//! such and never stands in for the track. Nothing of a stream outlives its playback.
+//! such and never stands in for the track. Played tracks are kept and can be downloaded, sealed in
+//! [`music::vault`].
 
 mod api;
 mod app;
@@ -22,12 +23,12 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use music::features::{
-    ArtistBios, CollectionRadio, IsrcLookup, NewReleases, PlaylistVisibility, PublicService,
-    Qualities, Radio, ServiceIds,
+    ArtistBios, CollectionRadio, Downloads, IsrcLookup, Keeps, NewReleases, PlaylistVisibility,
+    PublicService, Qualities, Radio, ServiceIds,
 };
 use music::{
-    Features, InputSource, MusicProvider, PromptSink, ProviderSession, Shape, SignIn,
-    SignInFailure, SignInProblem, SignInPrompt,
+    Features, InputSource, MusicProvider, PlaybackFactory, PromptSink, ProviderSession, Shape,
+    SignIn, SignInFailure, SignInProblem, SignInPrompt,
 };
 
 use crate::api::{Api, Expired};
@@ -145,6 +146,18 @@ impl MusicProvider for QobuzProvider {
         true
     }
 
+    fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
+        let stored = auth::load()?;
+        let http = api::http()
+            .inspect_err(|error| log::warn!("qobuz: cannot build an offline client: {error:#}"))
+            .ok()?;
+        let api = Api::new(http, stored, true);
+        Some(playback::factory(QobuzClient::new(
+            api,
+            music::UserProfile::default(),
+        )))
+    }
+
     async fn restore(&self) -> Result<Option<ProviderSession>> {
         Self::restore_stored().await
     }
@@ -184,6 +197,8 @@ fn session(client: QobuzClient, profile: music::UserProfile) -> ProviderSession 
             .with::<dyn NewReleases>(api.clone())
             .with::<dyn IsrcLookup>(api.clone())
             .with::<dyn PlaylistVisibility>(api.clone())
+            .fact(Keeps)
+            .fact(Downloads)
             .fact(Qualities(client::QUALITIES))
             .fact(PublicService {
                 domain: "qobuz.com",

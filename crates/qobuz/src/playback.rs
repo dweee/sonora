@@ -4,19 +4,21 @@
 //! A seek past what has arrived starts a second download near the target through a
 //! [`ranged::File`], and a url that runs out part way is asked for again.
 //!
-//! Qobuz tracks are never kept: no shelf, so nothing of a stream reaches the vault, the cache
-//! or a download, and every play asks Qobuz for the stream again. What spools while a track
-//! plays is sealed on disk.
+//! A track that has arrived whole is kept in the vault, sealed the way every kept track is, and a
+//! kept or downloaded one plays again without asking Qobuz for the stream. What spools while a
+//! track plays is sealed on disk as well.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use engine::{self, Fetch, Loudness};
-use music::{Ask, Encoding, PlaybackFactory, TrackId};
+use music::vault::{Recording, Shelf};
+use music::{Ask, Encoding, PlaybackFactory, Quality, TrackId};
 use reqwest::header::HeaderMap;
 use rodio::Source as _;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sound::decode::{self, Decoded, Media};
 use sound::ranged::{self, Address, Resuming};
@@ -42,8 +44,8 @@ const SPOOL_CEILING: u64 = 4 * 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Loaded {
     stream: Stream<Long>,
-    /// What a seek past the download enters the file with. `None` for a format a seek cannot
-    /// enter part way.
+    /// What a seek past the download enters the file with. `None` for a track from the vault,
+    /// which is whole, and for a format a seek cannot enter part way.
     file: Option<Arc<ranged::File<Long>>>,
     duration: Option<Duration>,
     loudness: Option<Loudness>,
@@ -59,6 +61,20 @@ struct Qobuz {
     /// The http client the track's bytes come through, which gives up on a stalled request
     /// sooner than the api client does.
     media: reqwest::Client,
+    /// Where played tracks are kept, so playing one again fetches nothing.
+    shelf: Option<Shelf>,
+}
+
+/// What Qobuz said about a track, kept beside it in the vault.
+#[derive(Serialize, Deserialize)]
+struct Facts {
+    /// The format the kept stream was granted at, which a report of a later play names.
+    format: u64,
+    duration_s: Option<u64>,
+    lufs: Option<f32>,
+    peak: Option<f32>,
+    /// What Qobuz announced the stream as, for a file whose header does not say.
+    encoding: Option<Encoding>,
 }
 
 /// What a download asks Qobuz for a fresh url of the file it is fetching, once the signed one
@@ -93,23 +109,77 @@ impl ranged::Renew for Renewal {
 /// the app.
 pub fn factory(client: QobuzClient) -> Arc<dyn PlaybackFactory> {
     let media = ranged::media("qobuz", || client.http().clone());
-    engine::factory(move |_| Qobuz {
+    engine::factory(move |config| Qobuz {
         client: client.clone(),
         media: media.clone(),
+        shelf: config.vault.as_ref().map(|vault| vault.shelf("qobuz")),
     })
 }
 
 impl Qobuz {
-    /// Starts the download of `url` and waits for the preroll.
+    /// The track from the vault, when it was kept at the level asked for.
+    async fn recall(&self, id: &str, quality: Quality) -> Option<Loaded> {
+        let kept = self.shelf.as_ref()?.find(id, quality.id()).await?;
+        let facts = serde_json::from_slice::<Facts>(&kept.facts)
+            .inspect_err(|error| {
+                log::warn!("playback: the kept facts of {id} do not read: {error}")
+            })
+            .ok()?;
+        let stream = Stream::pulling(kept.source, Some(kept.length), Long)
+            .primed()
+            .await
+            .inspect_err(|error| log::warn!("playback: the kept copy of {id} broke: {error:#}"))
+            .ok()?;
+        log::debug!("playback: {id} started from the vault");
+        self.client.recalled(id, facts.format);
+        Some(Loaded {
+            encoding: encoding(&stream, facts.encoding),
+            stream,
+            file: None,
+            duration: facts.duration_s.map(Duration::from_secs),
+            loudness: facts.lufs.map(|lufs| Loudness {
+                lufs,
+                peak: facts.peak,
+            }),
+        })
+    }
+
+    /// Starts the download of what `grant` is for and waits for the preroll. The track is kept at
+    /// `quality` once all of it has arrived, with the loudness `heard` holds by then.
     async fn arrive(
         &self,
         id: &str,
-        url: String,
-        renewal: Arc<Renewal>,
+        quality: Quality,
+        grant: &Grant,
+        heard: Arc<OnceLock<Loudness>>,
     ) -> Result<(Stream<Long>, Option<Arc<ranged::File<Long>>>)> {
+        let url = grant.url.clone();
+        let renewal = Arc::new(Renewal {
+            client: self.client.clone(),
+            id: id.to_owned(),
+            grant: grant.clone(),
+        });
         let address = Address::new("qobuz", self.media.clone(), url.clone());
         let body = Resuming::open(address.renewed(renewal.clone())).await?;
         let total = body.total();
+        let body = match &self.shelf {
+            Some(shelf) => {
+                let grant = grant.clone();
+                let facts = move || {
+                    let heard = heard.get();
+                    serde_json::to_vec(&Facts {
+                        format: grant.format,
+                        duration_s: grant.duration.map(|duration| duration.as_secs()),
+                        lufs: heard.map(|loudness| loudness.lufs),
+                        peak: heard.and_then(|loudness| loudness.peak),
+                        encoding: grant.encoding,
+                    })
+                    .ok()
+                };
+                shelf.keep(id, quality.id(), facts, body)
+            }
+            None => Recording::through(body),
+        };
         let stream = Stream::pulling(body, total, Long).primed().await?;
         let media = self.media.clone();
         let reach = ranged::Reach::new("qobuz", id, move |_| {
@@ -142,25 +212,30 @@ impl Fetch for Qobuz {
     /// Asks for the chosen quality, or the best below it the account and the track allow, and
     /// starts the download, which is waited for only as far as the preroll and no longer than
     /// `PRIMING`. The track's loudness is read beside all of that, so it seldom adds to the wait
-    /// and never by more than `LISTING`.
+    /// and never by more than `LISTING`. A track in the vault needs none of it.
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
+        if let Some(loaded) = self.recall(id, ask.quality).await {
+            return Ok(loaded);
+        }
+        let heard = Arc::new(OnceLock::new());
         let start = async {
             let grant = self.client.grant(id, ask.quality).await?;
-            let renewal = Arc::new(Renewal {
-                client: self.client.clone(),
-                id: id.to_owned(),
-                grant: grant.clone(),
-            });
-            let arriving = self.arrive(id, grant.url.clone(), renewal);
+            let arriving = self.arrive(id, ask.quality, &grant, heard.clone());
             let (stream, file) = tokio::time::timeout(PRIMING, arriving)
                 .await
                 .context("the qobuz track did not start arriving in time")??;
             anyhow::Ok((grant, stream, file))
         };
-        let listing = async { Ok(self.listing(id).await) };
+        let listing = async {
+            let listing = self.listing(id).await;
+            if let Some(loudness) = listing.as_ref().and_then(wire::loudness) {
+                heard.set(loudness).ok();
+            }
+            Ok(listing)
+        };
         let ((grant, stream, file), listing) = tokio::try_join!(start, listing)?;
-        let encoding = encoding(&grant, &stream);
+        let encoding = encoding(&stream, grant.encoding);
         log::info!("qobuz: {id} arrives as {encoding:?}");
         let listed = listing.as_ref();
         Ok(Loaded {
@@ -171,9 +246,13 @@ impl Fetch for Qobuz {
                     .and_then(|listing| listing["duration"].as_u64())
                     .map(Duration::from_secs)
             }),
-            loudness: listed.and_then(wire::loudness),
+            loudness: heard.get().copied(),
             encoding,
         })
+    }
+
+    fn shelf(&self) -> Option<&Shelf> {
+        self.shelf.as_ref()
     }
 
     fn length(&self, loaded: &Loaded) -> Option<Duration> {
@@ -264,14 +343,14 @@ impl Fetch for Qobuz {
     }
 }
 
-/// How the stream is encoded. A FLAC file's own header says so, and what Qobuz announced with the
+/// How the stream is encoded. A FLAC file's own header says so, and what Qobuz `announced` with the
 /// url stands in for a file that has none.
-fn encoding(grant: &Grant, stream: &Stream<Long>) -> Option<Encoding> {
+fn encoding(stream: &Stream<Long>, announced: Option<Encoding>) -> Option<Encoding> {
     stream
         .with(|_, spool| ranged::flac_format(spool))
         .flatten()
         .map(|(depth, rate)| Encoding::Flac { depth, rate })
-        .or(grant.encoding)
+        .or(announced)
 }
 
 /// A seekable decoder over the whole of a track.

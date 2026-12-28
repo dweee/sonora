@@ -113,6 +113,8 @@ pub(crate) struct Grant {
 struct Granted {
     format: u64,
     blob: Option<String>,
+    /// Whether the track plays from the vault, so no stream was asked for and there is no blob yet.
+    kept: bool,
 }
 
 impl fmt::Debug for Grant {
@@ -253,6 +255,16 @@ impl QobuzClient {
         while grants.len() > GRANTS_KEPT {
             grants.pop_front();
         }
+    }
+
+    /// Notes that `track_id` was loaded from the vault, where it was kept at `format`.
+    pub(crate) fn recalled(&self, track_id: &str, format: u64) {
+        let granted = Granted {
+            format,
+            blob: None,
+            kept: true,
+        };
+        self.keep_grant(track_id, granted);
     }
 
     /// Notes that a play of `track_id` starts now under `granted`.
@@ -630,11 +642,16 @@ impl MusicApi for QobuzClient {
     }
 
     /// Tells Qobuz a stream has started, at the format it was granted. A track the player never
-    /// asked a url for has nothing to report.
+    /// loaded has nothing to report. One from the vault asks for its stream first, since only the
+    /// blob that comes with one lets Qobuz count the play.
     async fn report_play(&self, track_id: &str, _from: Option<PlayedFrom<'_>>) -> Result<()> {
-        let Some(granted) = self.granted(track_id) else {
+        let Some(mut granted) = self.granted(track_id) else {
             return Ok(());
         };
+        if granted.kept {
+            let asked = self.ask_grant(track_id, granted.format).await?;
+            (_, granted) = asked.context("qobuz no longer streams the kept track in full")?;
+        }
         self.begin(track_id, granted.clone());
         let events = json!([{
             "user_id": number(self.user_id())?,
@@ -1105,6 +1122,7 @@ fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
     let granted = Granted {
         format,
         blob: answer["blob"].as_str().map(str::to_owned),
+        kept: false,
     };
     Ok(Some((grant, granted)))
 }
@@ -1321,6 +1339,7 @@ mod tests {
         let granted = |blob: &str| Granted {
             format: 6,
             blob: Some(blob.to_owned()),
+            kept: false,
         };
         let first = SystemTime::now();
         client.begin("99", granted("first"));
@@ -1332,6 +1351,39 @@ mod tests {
         assert_eq!(blob(first).as_deref(), Some("first"));
         assert_eq!(blob(second).as_deref(), Some("second"));
         assert_eq!(blob(second), None);
+    }
+
+    #[tokio::test]
+    async fn a_play_from_the_vault_is_reported_under_a_blob_of_its_own() {
+        let stream =
+            |blob: &str| json!({"url": "https://cdn.test/a", "format_id": 6, "blob": blob});
+        let done = || (200, json!({"status": "success"}));
+        let server = Server::start(vec![
+            (200, stream("first")),
+            done(),
+            (200, stream("second")),
+            done(),
+            done(),
+        ]);
+        let client = client(&server);
+        client.recalled("99", 6);
+        client.report_play("99", None).await.unwrap();
+        client.report_play("99", None).await.unwrap();
+        let played = Stream {
+            track_id: "99".into(),
+            context: None,
+            started: SystemTime::now(),
+            ended: SystemTime::now(),
+            played: Duration::from_secs(30),
+            stretches: Vec::new(),
+            began: music::Cause::Listener,
+            stopped: music::Cause::Finished,
+            shuffle: false,
+        };
+        client.streamed(played).await.unwrap();
+        let sent = server.sent();
+        assert_eq!(query(&sent[0])["format_id"], "6");
+        assert!(sent[4].contains(r#""blob":"second""#));
     }
 
     #[tokio::test]
