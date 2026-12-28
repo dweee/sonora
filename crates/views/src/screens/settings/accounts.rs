@@ -183,12 +183,7 @@ impl SettingsView {
         let muted = theme.muted_foreground;
         // The service the account belongs to, named next to the region so the card says which
         // provider it is rather than a bare country code.
-        let provider = self
-            .session
-            .read(cx)
-            .providers()
-            .find(|info| info.active)
-            .map(|info| info.name.to_string());
+        let provider = self.session.read(cx).provider_name();
 
         let offline = self.session.read(cx).local_only();
 
@@ -234,7 +229,7 @@ impl SettingsView {
                     .min_w_0()
                     .child(match self.session.read(cx).state() {
                         SessionState::SignedIn(profile) => {
-                            let account = match &provider {
+                            let account = match provider {
                                 Some(provider) => t!(
                                     "settings-profile-account",
                                     provider = provider,
@@ -1176,16 +1171,18 @@ impl SettingsView {
 
     /// Starts signing another server in to the empty slot `spare`, the way its provider asks.
     fn add_account(&mut self, spare: &'static str, cx: &mut Context<Self>) {
-        let Some(info) = self
+        let Some((name, options, web_sign_in)) = self
             .session
             .read(cx)
             .providers()
+            .iter()
             .find(|info| info.slug == spare)
+            .map(|info| (info.name, info.options.clone(), info.web_sign_in))
         else {
             return;
         };
         self.chosen = None;
-        self.start_sign_in(spare, info.name, &info.options, info.web_sign_in, false, cx);
+        self.start_sign_in(spare, name, &options, web_sign_in, false, cx);
     }
 
     /// The button that stops a sign-in in flight.
@@ -1338,14 +1335,13 @@ impl SettingsView {
     ) -> impl IntoElement {
         let theme = *cx.theme();
         let pending = self.session.read(cx).is_pending();
-        let info = self
+        let (web_sign_in, methods) = self
             .session
             .read(cx)
             .providers()
-            .find(|info| info.slug == slug);
-        let web_sign_in = info.as_ref().is_some_and(|info| info.web_sign_in);
-        let methods = info
-            .map(|info| SignIn::offered(&info.options, info.guest))
+            .iter()
+            .find(|info| info.slug == slug)
+            .map(|info| (info.web_sign_in, SignIn::offered(&info.options, info.guest)))
             .unwrap_or_default();
         let buttons = methods.into_iter().flat_map(|method| {
             self.method_buttons(slug, provider, method, web_sign_in, pending, cx)

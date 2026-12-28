@@ -749,6 +749,7 @@ impl Control {
             ProviderCommand::List => Value::Providers(
                 session
                     .providers()
+                    .iter()
                     .filter(|info| !info.spare)
                     .map(|info| wire::Provider {
                         slug: info.slug.to_owned(),
