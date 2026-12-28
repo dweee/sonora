@@ -52,12 +52,13 @@ const OPEN_COALESCE: Duration = Duration::from_millis(250);
 const RENEWAL_WAIT: Duration = Duration::from_secs(3);
 /// What makes a smaller copy of a cover from each provider's image server. Each answers only for
 /// the urls its own provider hands out, so at most one of them rewrites any url.
-const THUMBNAILS: [fn(&str, u32) -> Option<String>; 8] = [
+const THUMBNAILS: [fn(&str, u32) -> Option<String>; 9] = [
     spotify::SpotifyProvider::thumbnail_at,
     apple::AppleProvider::thumbnail_at,
     youtube::YouTubeProvider::thumbnail_at,
     tidal::TidalProvider::thumbnail_at,
     deezer::DeezerProvider::thumbnail_at,
+    qobuz::QobuzProvider::thumbnail_at,
     jellyfin::JellyfinProvider::thumbnail_at,
     plex::PlexProvider::thumbnail_at,
     subsonic::SubsonicProvider::thumbnail_at,
@@ -146,15 +147,16 @@ fn main() -> ExitCode {
 
         let database = storage::Database::standard();
         let spotify = Arc::new(
-            spotify::SpotifyProvider::from_env()
-                .with_browser_confirmation(|| i18n::t!("login-browser-confirmed").to_string()),
+            spotify::SpotifyProvider::from_env().with_browser_confirmation(browser_confirmation),
         );
+        let qobuz = qobuz::QobuzProvider::new().with_browser_confirmation(browser_confirmation);
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
             Arc::new(youtube::YouTubeProvider::new()),
             spotify.clone(),
             Arc::new(apple::AppleProvider::new()),
             Arc::new(tidal::TidalProvider::new()),
             Arc::new(deezer::DeezerProvider::new()),
+            Arc::new(qobuz),
             Arc::new(jellyfin::JellyfinProvider::new()),
             Arc::new(plex::PlexProvider::new()),
             Arc::new(subsonic::SubsonicProvider::new()),
@@ -337,6 +339,11 @@ fn follow(items: &[String], tail: bool, cx: &mut App) {
         let playback = Sonora::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.open_paths(paths, tail, cx));
     }
+}
+
+/// What the browser says once a sign-in it was sent to has gone through.
+fn browser_confirmation() -> String {
+    i18n::t!("login-browser-confirmed").to_string()
 }
 
 /// The smallest copy of `cover` its provider's image server holds that still covers `edge`
