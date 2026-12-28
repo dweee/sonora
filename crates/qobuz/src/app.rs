@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 
+use crate::api::LARGEST_BODY;
 use crate::auth::App;
 
 /// The web player, whose sign-in page names the script the pair is read from.
@@ -48,7 +49,7 @@ async fn bundle(http: &reqwest::Client, player: &str) -> Result<String> {
 }
 
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
-    let response = http
+    let mut response = http
         .get(url)
         .timeout(TIMEOUT)
         .send()
@@ -56,7 +57,18 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<String> {
         .map_err(reqwest::Error::without_url)?
         .error_for_status()
         .map_err(reqwest::Error::without_url)?;
-    Ok(response.text().await.map_err(reqwest::Error::without_url)?)
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        if body.len() + chunk.len() > LARGEST_BODY {
+            bail!("the qobuz web player response is too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// The path of the player's main script, `/resources/<version>/bundle.js`, out of its page.

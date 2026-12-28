@@ -58,6 +58,14 @@
 				<string>tidal</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Qobuz link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>qobuzapp</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>

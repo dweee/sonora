@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use engine::Loudness;
 use music::{
-    Album, ArtistRef, CoverOrigin, CoverSize, Credit, CreditSection, ItemId, Playlist, ReleaseDate,
-    ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, escape,
+    Album, ArtistRef, CoverOrigin, CoverSize, Credit, CreditSection, Genre, ItemId, Playlist,
+    ReleaseDate, ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, escape,
 };
 use serde_json::Value;
 
@@ -116,13 +116,17 @@ fn album_cover(album: &Value) -> Option<String> {
 }
 
 fn release_date(value: &Value) -> Option<ReleaseDate> {
+    let dates = &value["dates"];
     [
-        "release_date_original",
-        "release_date_stream",
-        "release_date_download",
+        &value["release_date_original"],
+        &value["release_date_stream"],
+        &value["release_date_download"],
+        &dates["original"],
+        &dates["stream"],
+        &dates["download"],
     ]
     .into_iter()
-    .find_map(|field| value[field].as_str().and_then(ReleaseDate::parse))
+    .find_map(|date| date.as_str().and_then(ReleaseDate::parse))
 }
 
 /// What kind of release Qobuz files an album as. It spells EPs several ways, all starting so.
@@ -134,7 +138,7 @@ fn release_type(album: &Value) -> ReleaseType {
         .to_ascii_lowercase();
     match kind.as_str() {
         "single" => ReleaseType::Single,
-        "compilation" => ReleaseType::Compilation,
+        "compilation" | "bestof" => ReleaseType::Compilation,
         kind if kind.starts_with("ep") => ReleaseType::Ep,
         _ => ReleaseType::Album,
     }
@@ -157,7 +161,7 @@ pub(crate) fn album(value: &Value) -> Option<Album> {
         cover,
         release_type: release_type(value),
         year: release_date.map_or(0, |date| date.year() as i32),
-        track_count: count(&value["tracks_count"]),
+        track_count: count(&value["tracks_count"]).max(count(&value["track_count"])),
         release_date,
         label: text(&value["label"]["name"]).unwrap_or_default(),
         copyrights: text(&value["copyright"]).into_iter().collect(),
@@ -175,12 +179,18 @@ pub(crate) fn track(value: &Value, album: Option<&Value>) -> Option<Track> {
         _ => album.unwrap_or(&Value::Null),
     };
     let album_refs = album_artists(on);
-    let performer = artist_ref(&value["performer"]);
-    let artist_refs: Vec<ArtistRef> = match performer {
+    let artist_refs = match artist_ref(&value["performer"]) {
         Some(performer) => vec![performer],
-        None => album_refs.clone(),
+        None => Some(album_artists(value))
+            .filter(|artists| !artists.is_empty())
+            .unwrap_or_else(|| album_refs.clone()),
     };
-    let streamable = value["streamable"].as_bool().unwrap_or(true);
+    let streamable = value["streamable"]
+        .as_bool()
+        .or_else(|| value["rights"]["streamable"].as_bool())
+        .unwrap_or(true);
+    // a radio says where a track stands on its album one level further in
+    let placed = &value["physical_support"];
     let mut track = Track {
         id: Some(TrackId::Provider(track_id)),
         name,
@@ -197,8 +207,10 @@ pub(crate) fn track(value: &Value, album: Option<&Value>) -> Option<Track> {
             .or_else(|| value["created_at"].as_i64()),
         release_date: release_date(value).or_else(|| release_date(on)),
         explicit: value["parental_warning"].as_bool().unwrap_or(false),
-        track_number: count(&value["track_number"]),
-        disc_number: count(&value["media_number"]).max(1),
+        track_number: count(&value["track_number"]).max(count(&placed["track_number"])),
+        disc_number: count(&value["media_number"])
+            .max(count(&placed["media_number"]))
+            .max(1),
         genres: text(&on["genre"]["name"]).into_iter().collect(),
         meta: TrackMeta {
             isrc: text(&value["isrc"]),
@@ -267,20 +279,30 @@ pub(crate) fn playlist(value: &Value, user_id: &str) -> Option<Playlist> {
     let owned = !user_id.is_empty() && owner_id == user_id;
     let cover = ["image_rectangle", "images300", "images150", "images"]
         .into_iter()
-        .find_map(|field| value[field].as_array()?.iter().find_map(text));
+        .find_map(|field| value[field].as_array()?.iter().find_map(text))
+        .or_else(|| text(&value["image"]["rectangle"]));
+    let rights = &value["rights"];
     Some(Playlist {
         id: ItemId::provider(id),
         name: text(&value["name"])?,
         owner: text(&owner["name"]).unwrap_or_default(),
         owner_id,
         owned,
-        collaborative: value["is_collaborative"].as_bool().unwrap_or(false),
-        public: value["is_public"].as_bool().unwrap_or(false),
+        collaborative: truthy(&value["is_collaborative"]) || truthy(&rights["collaborative"]),
+        public: truthy(&value["is_public"]) || truthy(&rights["public"]),
         cover,
         cover_origin: CoverOrigin::Provider,
         track_count: count(&value["tracks_count"]),
         modified_at: value["updated_at"].as_i64(),
         ..Playlist::default()
+    })
+}
+
+pub(crate) fn genre(value: &Value) -> Option<Genre> {
+    Some(Genre {
+        id: ItemId::provider(id(&value["id"])?),
+        name: text(&value["name"])?,
+        cover: None,
     })
 }
 
@@ -378,6 +400,13 @@ pub(crate) fn page<'a>(answer: &'a Value, key: &str) -> (&'a [Value], Option<usi
     let items = listing["items"].as_array().map_or(&[][..], Vec::as_slice);
     let total = listing["total"].as_u64().map(|total| total as usize);
     (items, total)
+}
+
+/// Whether a flag is set, as Qobuz writes it either as a boolean or as a number.
+pub(crate) fn truthy(flag: &Value) -> bool {
+    flag.as_bool()
+        .or_else(|| flag.as_u64().map(|number| number != 0))
+        .unwrap_or(false)
 }
 
 fn count(value: &Value) -> u32 {
