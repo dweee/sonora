@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use md5::{Digest as _, Md5};
-use music::features::{IsrcLookup, PlaylistVisibility};
+use music::features::{IsrcLookup, PlaylistOrder, PlaylistVisibility};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverSize, Credit,
     Encoding, Found, Genre, GenreDetail, HomeFeed, Isrc, MediaKind, MusicApi, Offer, Page, Pages,
@@ -68,6 +68,9 @@ const LOOKUPS: usize = 4;
 /// How many recent stream grants, and how many plays, are kept for the listening reports, which
 /// covers the track playing and the ones fetched ahead of it.
 const GRANTS_KEPT: usize = 16;
+/// How many artist names or portraits are kept in memory before the map resets, so a long
+/// session never grows without bound.
+const CACHE_CAP: usize = 512;
 
 /// A signed-in Qobuz session. Clones share one transport and one set of stream grants.
 #[derive(Clone)]
@@ -82,6 +85,8 @@ struct Inner {
     names: Mutex<HashMap<String, String>>,
     /// The portraits looked up by artist id, since lists ask for the same ones again.
     portraits: Mutex<HashMap<String, String>>,
+    /// The catalog's genres once read, so opening a genre page does not fetch the list again.
+    genres: Mutex<Option<Vec<Genre>>>,
     /// What each recent stream was granted at, so a report can name the format and the blob.
     grants: Mutex<VecDeque<(String, Granted)>>,
     /// The plays whose start was reported and whose end was not, oldest first.
@@ -135,6 +140,7 @@ impl QobuzClient {
                 profile: Mutex::new(profile),
                 names: Mutex::default(),
                 portraits: Mutex::default(),
+                genres: Mutex::new(None),
                 grants: Mutex::new(VecDeque::new()),
                 playing: Mutex::new(VecDeque::new()),
             }),
@@ -156,6 +162,18 @@ impl QobuzClient {
     /// The session's sign-in as it stands now.
     pub(crate) fn credentials(&self) -> Credentials {
         self.api().credentials()
+    }
+
+    /// The catalog genres kept from an earlier read, if any.
+    pub(crate) fn cached_genres(&self) -> Option<Vec<Genre>> {
+        lock(&self.inner.genres).clone()
+    }
+
+    /// Keeps the catalog genres for later genre page lookups.
+    pub(crate) fn store_genres(&self, genres: &[Genre]) {
+        if !genres.is_empty() {
+            *lock(&self.inner.genres) = Some(genres.to_vec());
+        }
     }
 
     /// Checks the stored token with Qobuz and reads the account it belongs to.
@@ -526,7 +544,7 @@ impl MusicApi for QobuzClient {
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
         let value = self.artist_value(artist_id, 50).await?;
         let name = wire::text(&value["name"]).unwrap_or_default();
-        lock(&self.inner.names).insert(artist_id.to_owned(), name.clone());
+        remember(&self.inner.names, artist_id.to_owned(), name.clone());
         let (albums, _) = wire::page(&value, "albums");
         let albums = music::newest_first(albums.iter().filter_map(wire::album).collect());
         Ok(Artist {
@@ -612,7 +630,9 @@ impl MusicApi for QobuzClient {
             .filter_map(std::future::ready)
             .collect()
             .await;
-        lock(&self.inner.portraits).extend(found.iter().cloned());
+        for (id, portrait) in &found {
+            remember(&self.inner.portraits, id.clone(), portrait.clone());
+        }
         images.extend(found);
         Ok(images)
     }
@@ -938,7 +958,8 @@ impl MusicApi for QobuzClient {
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
-        Ok(self.playlist(playlist_id).await?.tracks)
+        let (_, tracks) = self.playlist_rows(playlist_id, listed_track).await?;
+        Ok(wire::shared(tracks))
     }
 
     /// Read from the first rows alone, which hold enough distinct covers for a mosaic, so a long
@@ -1022,6 +1043,58 @@ impl MusicApi for QobuzClient {
 
     async fn genre_cover(&self, genre_id: &str) -> Result<Option<String>> {
         self.newest_cover(genre_id).await
+    }
+}
+
+#[async_trait]
+impl PlaylistOrder for QobuzClient {
+    /// Moves one entry at a time through `playlist/updateTracksPosition`, which takes the
+    /// playlist entry's own id and the index to insert before.
+    async fn reorder_playlist(
+        &self,
+        playlist_id: &str,
+        seen: &[String],
+        wanted: &[String],
+    ) -> Result<()> {
+        let (_, rows) = self
+            .playlist_rows(playlist_id, |row| {
+                Some((wire::id(&row["id"]), wire::id(&row["playlist_track_id"])))
+            })
+            .await?;
+        let indexed: Vec<usize> = (0..rows.len())
+            .filter(|&index| rows[index].0.is_some())
+            .collect();
+        let listed: Vec<Option<&str>> = indexed
+            .iter()
+            .map(|&index| rows[index].0.as_deref())
+            .collect();
+        music::order::confirm(&listed, seen)?;
+        let steps = music::order::moves(seen, wanted)?;
+        let placements = music::order::placements(rows.len(), &indexed, &steps)?;
+        let mut entries: Vec<&str> = rows
+            .iter()
+            .map(|(_, entry)| {
+                entry
+                    .as_deref()
+                    .context("the qobuz playlist names no entry to move")
+            })
+            .collect::<Result<_>>()?;
+        for placement in placements {
+            let entry = entries[placement.from];
+            self.api()
+                .post(
+                    "playlist/updateTracksPosition",
+                    &[
+                        ("playlist_id", playlist_id.to_owned()),
+                        ("playlist_track_ids", entry.to_owned()),
+                        ("insert_before", placement.before.to_string()),
+                    ],
+                )
+                .await
+                .context("cannot reorder the qobuz playlist")?;
+            music::order::move_item(&mut entries, placement.from, placement.to());
+        }
+        Ok(())
     }
 }
 
@@ -1181,6 +1254,15 @@ fn iso_8601(seconds: u64) -> String {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Inserts into a bounded lookup map, clearing it once it reaches [`CACHE_CAP`].
+fn remember(map: &Mutex<HashMap<String, String>>, key: String, value: String) {
+    let mut held = lock(map);
+    if held.len() >= CACHE_CAP && !held.contains_key(&key) {
+        held.clear();
+    }
+    held.insert(key, value);
 }
 
 #[cfg(test)]
@@ -1562,5 +1644,45 @@ mod tests {
         client.streamed(stream).await.unwrap();
         let sent = server.sent();
         assert!(sent[3].contains(r#""blob":"first""#));
+    }
+
+    #[tokio::test]
+    async fn reorder_moves_tracks_by_their_playlist_entry_ids() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"tracks": {"total": 3, "items": [
+                    {"id": 10, "playlist_track_id": 100},
+                    {"id": 20, "playlist_track_id": 200},
+                    {"id": 30, "playlist_track_id": 300}
+                ]}}),
+            ),
+            (200, json!({"id": 7})),
+        ]);
+        let client = client(&server);
+        let seen = ["10".into(), "20".into(), "30".into()];
+        let wanted = ["20".into(), "30".into(), "10".into()];
+        client.reorder_playlist("7", &seen, &wanted).await.unwrap();
+        let sent = server.sent();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("playlist/updateTracksPosition"));
+        assert!(sent[1].contains("playlist_track_ids=100"));
+        assert!(sent[1].contains("insert_before=3"));
+    }
+
+    #[tokio::test]
+    async fn reorder_refuses_a_playlist_that_changed_underfoot() {
+        let server = Server::start(vec![(
+            200,
+            json!({"tracks": {"total": 2, "items": [
+                {"id": 10, "playlist_track_id": 100},
+                {"id": 99, "playlist_track_id": 990}
+            ]}}),
+        )]);
+        let client = client(&server);
+        let seen = ["10".into(), "20".into()];
+        let wanted = ["20".into(), "10".into()];
+        assert!(client.reorder_playlist("7", &seen, &wanted).await.is_err());
+        assert_eq!(server.sent().len(), 1);
     }
 }

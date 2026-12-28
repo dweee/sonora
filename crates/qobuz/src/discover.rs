@@ -1,14 +1,18 @@
 //! What Qobuz puts forward: the shelves of its discover page, whole or for one genre, its radios
 //! and what the artists a listener follows put out.
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use futures::{StreamExt as _, stream};
 use jiff::civil::Date;
-use music::features::{CollectionRadio, NewReleases, Radio};
-use music::{Album, ArtistCatalogue, Genre, GenreItem, GenreSection, RadioSeed, Track};
+use music::features::{CollectionRadio, EditorsPicks, NewReleases, Radio, ShelfPages};
+use music::{
+    Album, ArtistCatalogue, Genre, GenreDetail, GenreItem, GenreSection, RadioSeed, SectionLink,
+    Track,
+};
 use serde_json::Value;
 
+use crate::api::{self, MOST_ENTRIES};
 use crate::client::QobuzClient;
 use crate::wire;
 
@@ -23,6 +27,17 @@ const SHELVES: [(&str, &str); 7] = [
     ("qobuzissims", "home-qobuzissime"),
     ("ideal_discography", "home-essential-albums"),
 ];
+/// The editorial shelves shown on Editors' Picks, in order.
+const PICKS_SHELVES: [&str; 6] = [
+    "album_of_the_week",
+    "press_awards",
+    "qobuzissims",
+    "ideal_discography",
+    "new_releases",
+    "playlists",
+];
+/// How many items a full shelf page asks for.
+const SHELF_LIMIT: usize = 50;
 /// How many of an artist's releases are read at a time while looking for new ones.
 const RELEASES_PAGE: usize = 20;
 /// How many followed artists are asked about at once.
@@ -40,17 +55,22 @@ impl QobuzClient {
             .get("discover/index", &query)
             .await
             .context("cannot load what qobuz suggests")?;
-        Ok(shelves(&answer, self.user_id()))
+        Ok(shelves(&answer, self.user_id(), genre.is_none()))
     }
 
     pub(crate) async fn genre_list(&self) -> Result<Vec<Genre>> {
+        if let Some(cached) = self.cached_genres() {
+            return Ok(cached);
+        }
         let answer = self
             .api()
             .get("genre/list", &[])
             .await
             .context("cannot load the qobuz genres")?;
         let (rows, _) = wire::page(&answer, "genres");
-        Ok(rows.iter().filter_map(wire::genre).collect())
+        let genres: Vec<Genre> = rows.iter().filter_map(wire::genre).collect();
+        self.store_genres(&genres);
+        Ok(genres)
     }
 
     /// The cover of the newest release of a genre, since Qobuz has no pictures of its genres.
@@ -86,6 +106,8 @@ impl QobuzClient {
         appearances: bool,
     ) -> Result<(ArtistCatalogue, bool)> {
         let mut found = ArtistCatalogue::default();
+        let mut last: Vec<Option<String>> = Vec::new();
+        let mut seen = 0;
         for offset in (0..).step_by(RELEASES_PAGE) {
             let query = [
                 ("artist_id", artist_id.to_owned()),
@@ -99,6 +121,11 @@ impl QobuzClient {
                 .await
                 .with_context(|| format!("cannot load the new releases of {artist_id}"))?;
             let rows = answer["items"].as_array().map_or(&[][..], Vec::as_slice);
+            let ids: Vec<Option<String>> = rows.iter().map(|row| wire::id(&row["id"])).collect();
+            if !ids.is_empty() && ids == last {
+                return Err(api::endless());
+            }
+            seen += rows.len();
             let (own, others): (Vec<Album>, Vec<Album>) = rows
                 .iter()
                 .filter_map(wire::album)
@@ -117,8 +144,79 @@ impl QobuzClient {
             if older || !more {
                 return Ok((found, older));
             }
+            if seen >= MOST_ENTRIES {
+                return Err(api::endless());
+            }
+            last = ids;
         }
         Ok((found, false))
+    }
+}
+
+#[async_trait]
+impl EditorsPicks for QobuzClient {
+    async fn editors_picks(&self) -> Result<GenreDetail> {
+        let answer = self
+            .api()
+            .get("discover/index", &[])
+            .await
+            .context("cannot load qobuz's editors' picks")?;
+        let sections = PICKS_SHELVES
+            .iter()
+            .filter_map(|&name| {
+                let title = SHELVES
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, title)| *title)?;
+                shelf(&answer, name, title, self.user_id(), true)
+            })
+            .collect();
+        Ok(GenreDetail {
+            name: String::new(),
+            featured: Vec::new(),
+            sections,
+        })
+    }
+}
+
+#[async_trait]
+impl ShelfPages for QobuzClient {
+    async fn shelf_page(&self, shelf: &str) -> Result<GenreDetail> {
+        let Some((title, endpoint, kind, key)) = shelf_source(shelf) else {
+            bail!("qobuz has no shelf {shelf}");
+        };
+        let answer = self
+            .api()
+            .get(
+                endpoint,
+                &[
+                    ("type", kind.to_owned()),
+                    ("limit", SHELF_LIMIT.to_string()),
+                ],
+            )
+            .await
+            .with_context(|| format!("cannot load the qobuz shelf {shelf}"))?;
+        let (rows, _) = wire::page(&answer, key);
+        let items: Vec<GenreItem> = rows
+            .iter()
+            .filter_map(|row| match key {
+                "playlists" => wire::playlist(row, self.user_id()).map(GenreItem::Playlist),
+                _ => wire::album(row).map(GenreItem::Album),
+            })
+            .collect();
+        let sections = (!items.is_empty())
+            .then(|| GenreSection {
+                title: String::new(),
+                items,
+                more: None,
+            })
+            .into_iter()
+            .collect();
+        Ok(GenreDetail {
+            name: title.to_owned(),
+            featured: Vec::new(),
+            sections,
+        })
     }
 }
 
@@ -175,25 +273,52 @@ impl CollectionRadio for QobuzClient {
 }
 
 /// The shelves a discover answer holds something on.
-fn shelves(answer: &Value, user_id: &str) -> Vec<GenreSection> {
+fn shelves(answer: &Value, user_id: &str, link_more: bool) -> Vec<GenreSection> {
     SHELVES
         .iter()
-        .filter_map(|(name, title)| {
-            let rows = answer["containers"][*name]["data"]["items"].as_array()?;
-            let items: Vec<GenreItem> = rows
-                .iter()
-                .filter_map(|row| match *name {
-                    "playlists" => wire::playlist(row, user_id).map(GenreItem::Playlist),
-                    _ => wire::album(row).map(GenreItem::Album),
-                })
-                .collect();
-            (!items.is_empty()).then(|| GenreSection {
-                title: (*title).to_owned(),
-                items,
-                more: None,
-            })
-        })
+        .filter_map(|&(name, title)| shelf(answer, name, title, user_id, link_more))
         .collect()
+}
+
+/// One shelf of a discover answer, or `None` when it holds nothing.
+fn shelf(
+    answer: &Value,
+    name: &str,
+    title: &str,
+    user_id: &str,
+    link_more: bool,
+) -> Option<GenreSection> {
+    let rows = answer["containers"][name]["data"]["items"].as_array()?;
+    let items: Vec<GenreItem> = rows
+        .iter()
+        .filter_map(|row| match name {
+            "playlists" => wire::playlist(row, user_id).map(GenreItem::Playlist),
+            _ => wire::album(row).map(GenreItem::Album),
+        })
+        .collect();
+    (!items.is_empty()).then(|| GenreSection {
+        title: title.to_owned(),
+        items,
+        more: (link_more && shelf_source(name).is_some())
+            .then(|| SectionLink::Shelf(name.to_owned())),
+    })
+}
+
+/// The featured endpoint and listing key that backs a shelf's full page.
+fn shelf_source(name: &str) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    let title = SHELVES
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, title)| *title)?;
+    match name {
+        "new_releases" => Some((title, "album/getFeatured", "new-releases", "albums")),
+        "playlists" => Some((title, "playlist/getFeatured", "editor-picks", "playlists")),
+        "most_streamed" => Some((title, "album/getFeatured", "most-streamed", "albums")),
+        "press_awards" => Some((title, "album/getFeatured", "press-awards", "albums")),
+        "qobuzissims" => Some((title, "album/getFeatured", "qobuzissims", "albums")),
+        "ideal_discography" => Some((title, "album/getFeatured", "ideal-discography", "albums")),
+        _ => None,
+    }
 }
 
 /// Whether `artist_id` is one of the main artists of `album` rather than a guest on it.
@@ -233,9 +358,17 @@ mod tests {
                  "artists": [{"id": 3, "name": "Artist", "roles": ["main-artist"]}]},
             ]}},
         }});
-        let shelves = shelves(&answer, "42");
+        let shelves = shelves(&answer, "42", true);
         let titles: Vec<_> = shelves.iter().map(|shelf| shelf.title.as_str()).collect();
         assert_eq!(titles, ["home-newest-releases", "nav-playlists"]);
+        assert_eq!(
+            shelves[0].more,
+            Some(SectionLink::Shelf("new_releases".into()))
+        );
+        assert_eq!(
+            shelves[1].more,
+            Some(SectionLink::Shelf("playlists".into()))
+        );
         let [GenreItem::Album(album)] = shelves[0].items.as_slice() else {
             panic!("no album");
         };
@@ -304,5 +437,33 @@ mod tests {
         assert_eq!(track.artists.as_ref(), "Artist");
         assert_eq!((track.disc_number, track.track_number), (2, 5));
         assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_repeated_release_page_fails_instead_of_looping() {
+        let page = json!({"has_more": true, "items": [
+            {"id": "a", "title": "Undated", "artists": [{"id": 3, "name": "y", "roles": ["main-artist"]}]}
+        ]});
+        let server = Server::start(vec![(200, page.clone()), (200, page)]);
+        let read = client(&server)
+            .releases_since(&["3".to_owned()], date(2026, 10, 1), false)
+            .await
+            .unwrap();
+        assert!(read.into_iter().next().unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_shelf_page_reads_the_matching_featured_listing() {
+        let server = Server::start(vec![(
+            200,
+            json!({"albums": {"items": [
+                {"id": "a1", "title": "Picked", "artist": {"id": 1, "name": "Artist"}}
+            ]}}),
+        )]);
+        let page = client(&server).shelf_page("qobuzissims").await.unwrap();
+        assert_eq!(page.name, "home-qobuzissime");
+        assert_eq!(page.sections.len(), 1);
+        assert_eq!(page.sections[0].items.len(), 1);
+        assert_eq!(query(&server.sent()[0])["type"], "qobuzissims");
     }
 }

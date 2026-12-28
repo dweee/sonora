@@ -23,8 +23,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use music::features::{
-    ArtistBios, CollectionRadio, Downloads, IsrcLookup, Keeps, NewReleases, PlaylistVisibility,
-    PublicService, Qualities, Radio, ServiceIds,
+    ArtistBios, CollectionRadio, Downloads, EditorsPicks, IsrcLookup, Keeps, NewReleases,
+    PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds, ShelfPages,
 };
 use music::{
     Features, InputSource, MusicProvider, PlaybackFactory, PromptSink, ProviderSession, Shape,
@@ -164,17 +164,24 @@ impl MusicProvider for QobuzProvider {
 
     async fn sign_in(
         &self,
-        _method: SignIn,
+        method: SignIn,
         prompt: PromptSink,
         mut input: InputSource,
     ) -> Result<ProviderSession> {
-        let message = (self.browser_confirmation)();
-        // The app cancels by closing `input`, which nothing is ever sent on.
-        tokio::select! {
-            biased;
-            () = closed(&mut input) => Err(SignInFailure(SignInProblem::Cancelled))
-                .context("the qobuz sign-in was cancelled"),
-            signed_in = Self::sign_in_with(&prompt, message) => signed_in.map_err(explained),
+        match method {
+            SignIn::Default => {
+                let message = (self.browser_confirmation)();
+                // The app cancels by closing `input`, which nothing is ever sent on.
+                tokio::select! {
+                    biased;
+                    () = closed(&mut input) => Err(SignInFailure(SignInProblem::Cancelled))
+                        .context("the qobuz sign-in was cancelled"),
+                    signed_in = Self::sign_in_with(&prompt, message) => signed_in.map_err(explained),
+                }
+            }
+            SignIn::Secret | SignIn::Anonymous | SignIn::Path(_) | SignIn::Credentials { .. } => {
+                Err(anyhow::anyhow!("qobuz only signs in through the browser"))
+            }
         }
     }
 
@@ -195,7 +202,10 @@ fn session(client: QobuzClient, profile: music::UserProfile) -> ProviderSession 
             .with::<dyn Radio>(api.clone())
             .with::<dyn CollectionRadio>(api.clone())
             .with::<dyn NewReleases>(api.clone())
+            .with::<dyn EditorsPicks>(api.clone())
+            .with::<dyn ShelfPages>(api.clone())
             .with::<dyn IsrcLookup>(api.clone())
+            .with::<dyn PlaylistOrder>(api.clone())
             .with::<dyn PlaylistVisibility>(api.clone())
             .fact(Keeps)
             .fact(Downloads)
