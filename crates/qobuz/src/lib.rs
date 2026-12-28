@@ -12,6 +12,7 @@ mod app;
 mod auth;
 mod browser;
 mod client;
+mod discover;
 mod links;
 mod playback;
 mod wire;
@@ -21,7 +22,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use music::features::{
-    ArtistBios, IsrcLookup, PlaylistVisibility, PublicService, Qualities, ServiceIds,
+    ArtistBios, CollectionRadio, IsrcLookup, NewReleases, PlaylistVisibility, PublicService,
+    Qualities, Radio, ServiceIds,
 };
 use music::{
     Features, InputSource, MusicProvider, PromptSink, ProviderSession, Shape, SignIn,
@@ -177,6 +179,9 @@ fn session(client: QobuzClient, profile: music::UserProfile) -> ProviderSession 
         authenticated: true,
         features: Features::default()
             .fact(ArtistBios)
+            .with::<dyn Radio>(api.clone())
+            .with::<dyn CollectionRadio>(api.clone())
+            .with::<dyn NewReleases>(api.clone())
             .with::<dyn IsrcLookup>(api.clone())
             .with::<dyn PlaylistVisibility>(api.clone())
             .fact(Qualities(client::QUALITIES))

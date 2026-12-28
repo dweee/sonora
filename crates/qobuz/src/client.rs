@@ -13,9 +13,9 @@ use md5::{Digest as _, Md5};
 use music::features::{IsrcLookup, PlaylistVisibility};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverSize, Credit,
-    Encoding, Found, Isrc, MediaKind, MusicApi, Offer, Page, Pages, PlayedFrom, Playlist,
-    PlaylistDetail, Quality, SavedArtist, SearchPart, Stream, Track, Unsubscribed, UserProfile,
-    distinct_covers,
+    Encoding, Found, Genre, GenreDetail, HomeFeed, Isrc, MediaKind, MusicApi, Offer, Page, Pages,
+    PlayedFrom, Playlist, PlaylistDetail, Quality, SavedArtist, SearchPart, Stream, Track,
+    Unsubscribed, UserProfile, distinct_covers,
 };
 use serde_json::{Value, json};
 
@@ -143,11 +143,11 @@ impl QobuzClient {
         &self.inner.api.http
     }
 
-    fn api(&self) -> &Api {
+    pub(crate) fn api(&self) -> &Api {
         &self.inner.api
     }
 
-    fn user_id(&self) -> &str {
+    pub(crate) fn user_id(&self) -> &str {
         self.api().user_id()
     }
 
@@ -977,6 +977,35 @@ impl MusicApi for QobuzClient {
     ) -> Found {
         self.search_all(query).await
     }
+
+    async fn home(&self) -> Result<HomeFeed> {
+        Ok(HomeFeed {
+            sections: self.discover(None).await?,
+            ..HomeFeed::default()
+        })
+    }
+
+    async fn genres(&self) -> Result<Vec<Genre>> {
+        self.genre_list().await
+    }
+
+    async fn genre(&self, genre_id: &str) -> Result<GenreDetail> {
+        let (genres, sections) = tokio::join!(self.genre_list(), self.discover(Some(genre_id)));
+        let name = genres?
+            .into_iter()
+            .find(|genre| genre.id.as_str() == genre_id)
+            .map(|genre| genre.name)
+            .with_context(|| format!("qobuz has no genre {genre_id}"))?;
+        Ok(GenreDetail {
+            name,
+            featured: Vec::new(),
+            sections: sections?,
+        })
+    }
+
+    async fn genre_cover(&self, genre_id: &str) -> Result<Option<String>> {
+        self.newest_cover(genre_id).await
+    }
 }
 
 #[async_trait]
@@ -1038,8 +1067,8 @@ fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
     if unplanned {
         return Err(anyhow!(Unsubscribed { upgrade: UPGRADE }));
     }
-    let sample = truthy(&answer["sample"])
-        || truthy(&answer["is_sample"])
+    let sample = wire::truthy(&answer["sample"])
+        || wire::truthy(&answer["is_sample"])
         || answer["intent"]
             .as_str()
             .is_some_and(|intent| intent != "stream");
@@ -1078,13 +1107,6 @@ fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
         blob: answer["blob"].as_str().map(str::to_owned),
     };
     Ok(Some((grant, granted)))
-}
-
-/// Whether a flag is set, as Qobuz writes it either as a boolean or as a number.
-fn truthy(flag: &Value) -> bool {
-    flag.as_bool()
-        .or_else(|| flag.as_u64().map(|number| number != 0))
-        .unwrap_or(false)
 }
 
 /// The id Qobuz knows one entry of a playlist by, which is what removing it takes, when the row

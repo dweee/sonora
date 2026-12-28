@@ -165,6 +165,11 @@ home-newest-releases = Newest releases
 home-recently-played = Recently played
 home-most-played = Most played
 home-favorite-albums = Favorite albums
+home-top-albums = Top albums
+home-albums-of-the-week = Albums of the week
+home-awarded-albums = Awarded albums
+home-qobuzissime = Qobuzissime
+home-essential-albums = Essential albums
 home-artists = Artists
 home-collection-albums = Albums from your collection
 
