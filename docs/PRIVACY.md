@@ -42,13 +42,15 @@ Lyrics can be turned off entirely, per source, or for local files alone in the s
 
 ## Streaming and third-party services
 
-When you use Spotify, Apple Music, YouTube Music, Deezer, Tidal, SoundCloud, Subsonic, Jellyfin, Plex or another online integration, Sonora communicates with that service as needed to provide what you asked for. Data handled by those services is subject to their own privacy policies and terms.
+When you use Spotify, Apple Music, YouTube Music, Deezer, Tidal, Qobuz, SoundCloud, Subsonic, Jellyfin, Plex or another online integration, Sonora communicates with that service as needed to provide what you asked for. Data handled by those services is subject to their own privacy policies and terms.
 
-Some services are told what you play. Apple Music receives a report for every catalog track played. Subsonic, Jellyfin and Plex servers receive now-playing and stop reports with the playback position. To check that the network is up, Sonora opens a connection to the current service's host.
+Some services are told what you play. Apple Music receives a report for every catalog track played. Qobuz receives a report when a track starts, with the quality it plays at, and usually another once it ends, with when it started, how long it played and the version of Sonora. Subsonic, Jellyfin and Plex servers receive now-playing and stop reports with the playback position. To check that the network is up, Sonora opens a connection to the current service's host.
 
 Plex and Jellyfin receive the computer's hostname as the device name with their requests, along with a random identifier Sonora keeps on the device. Plex sees the same identifier for every Plex account on the device, and Jellyfin gets a new one at each sign-in.
 
 Signing in to YouTube Music, Apple Music, Deezer, SoundCloud or Plex opens the service's own sign-in page in a separate window that keeps no cookies or data after it closes. To play YouTube tracks, Sonora may load a YouTube page in a hidden window of the same kind, where Google's own scripts check that playback comes from a real client.
+
+Signing in to Qobuz opens Qobuz's own sign-in page in the default browser, which then hands Sonora a one-time code through an address on the same computer. Sonora never sees the password. To sign in, and again when Qobuz stops accepting the keys Sonora holds, Sonora loads Qobuz's public web player (play.qobuz.com) and reads the application identifier and keys it contains.
 
 ## Protected playback
 
@@ -115,7 +117,7 @@ The About section of the settings loads contributors' profile pictures from GitH
 
 Authentication credentials used by Sonora are stored locally on the user's device.
 
-Sonora does not transmit Spotify, Apple Music, YouTube Music, Deezer, Tidal, SoundCloud, or other provider credentials to Sonora-operated servers.
+Sonora does not transmit Spotify, Apple Music, YouTube Music, Deezer, Tidal, Qobuz, SoundCloud, or other provider credentials to Sonora-operated servers.
 
 Credentials are sent only to the relevant third-party service when required for authentication or API requests.
 
@@ -123,7 +125,7 @@ Credentials are sent only to the relevant third-party service when required for 
 
 Sonora stores application data locally on the user's device, including settings, playback state, provider credentials, local-library information, and other application state required for the application to function correctly.
 
-By default, Sonora keeps the tracks you play on disk, so playing them again downloads nothing. This cache takes up to 2 GB, which can be changed in the settings, and Spotify keeps up to 1 GB more of its own files. Tracks you download are kept until you remove them. Played and downloaded tracks are encrypted with a key held in the operating system's keychain, or in a key file only the user can read when no keychain is available. Downloads from Subsonic, Jellyfin and Plex servers are the exception and are kept as ordinary audio files. Spotify's files stay encrypted under Spotify's own key. Turning off "Keep played tracks" deletes the played tracks and leaves downloads alone.
+By default, Sonora keeps the tracks you play on disk, so playing them again downloads nothing. This cache takes up to 2 GB, which can be changed in the settings, and Spotify keeps up to 1 GB more of its own files. Tracks you download are kept until you remove them. Played and downloaded tracks are encrypted with a key held in the operating system's keychain, or in a key file only the user can read when no keychain is available. Qobuz tracks are never kept or downloaded. Downloads from Subsonic, Jellyfin and Plex servers are the exception and are kept as ordinary audio files. Spotify's files stay encrypted under Spotify's own key. Turning off "Keep played tracks" deletes the played tracks and leaves downloads alone.
 
 ## Logs
 

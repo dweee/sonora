@@ -21,7 +21,7 @@ use super::{Group, SettingsView, Slot};
 use crate::shared::device_code::device_code;
 use crate::shared::local;
 use crate::shared::marks::ProviderMark;
-use crate::shared::popups::{AccountPicker, Asking, CookiePrompt, CredentialsPrompt};
+use crate::shared::popups::{AccountPicker, CookiePrompt, CredentialsPrompt};
 use crate::shared::row_button::RowButton as _;
 use crate::shared::sign_in::SignInChoice as _;
 use crate::shared::text;
@@ -1211,7 +1211,7 @@ impl SettingsView {
                 this.chosen = None;
                 this.credentials.fill(&connection, cx);
                 this.editing_credentials = true;
-                this.credentials_for = Some(Asking::server(slug));
+                this.credentials_for = Some(slug);
                 cx.notify();
             }))
             .into_any_element()
@@ -1262,9 +1262,7 @@ impl SettingsView {
             .map(|method| method.buttons(web_sign_in))
             .sum();
         match methods.as_slice() {
-            [method @ SignIn::Credentials { .. }] => {
-                self.open_credentials(Asking::new(slug, provider, method), cx);
-            }
+            [SignIn::Credentials { .. }] => self.open_credentials(slug, cx),
             [SignIn::Secret] if buttons == 1 => self.start_manual(slug, provider, cx),
             [method] if buttons == 1 => {
                 let method = method.clone();
@@ -1370,10 +1368,9 @@ impl SettingsView {
             .update(cx, |session, cx| session.cancel_sign_in(cx));
     }
 
-    pub(super) fn open_credentials(&mut self, asking: Asking, cx: &mut Context<Self>) {
+    pub(super) fn open_credentials(&mut self, slug: &'static str, cx: &mut Context<Self>) {
         self.editing_credentials = false;
-        self.credentials.ask(&asking, cx);
-        self.credentials_for = Some(asking);
+        self.credentials_for = Some(slug);
         cx.notify();
     }
 
@@ -1389,14 +1386,13 @@ impl SettingsView {
     }
 
     pub(super) fn submit_credentials(&mut self, cx: &mut Context<Self>) {
-        let Some(asking) = self.credentials_for.clone() else {
+        let Some(slug) = self.credentials_for else {
             return;
         };
         let editing = self.editing_credentials;
-        let Some(method) = self.credentials.filled(&asking, editing, cx) else {
+        let Some(method) = self.credentials.filled(slug, editing, cx) else {
             return;
         };
-        let slug = asking.slug;
         self.clear_credentials(cx);
         self.session
             .update(cx, |session, cx| session.sign_in(slug, method, cx));
@@ -1404,7 +1400,7 @@ impl SettingsView {
 
     pub(super) fn credentials_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
         CredentialsPrompt::new(&self.credentials)
-            .asking(self.credentials_for.as_ref())
+            .provider(self.credentials_for.unwrap_or("subsonic"))
             .editing(self.editing_credentials)
             .on_submit(cx.listener(|this, _, _, cx| this.submit_credentials(cx)))
             .on_cancel(cx.listener(|this, _, _, cx| this.abandon_credentials(cx)))
@@ -1544,9 +1540,7 @@ impl SettingsView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.sign_in_running = true;
                 match &method {
-                    SignIn::Credentials { .. } => {
-                        this.open_credentials(Asking::new(slug, provider, &method), cx);
-                    }
+                    SignIn::Credentials { .. } => this.open_credentials(slug, cx),
                     method => {
                         let method = method.clone();
                         this.session

@@ -1,17 +1,16 @@
 //! Qobuz's catalog and the account's library through `api.json/0.2`, the stream urls the player
 //! fetches, and the listening reports Qobuz pays rights holders by.
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::StreamExt as _;
 use md5::{Digest as _, Md5};
-use music::features::IsrcLookup;
+use music::features::{IsrcLookup, PlaylistVisibility};
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, CoverSize, Credit,
     Encoding, Found, Isrc, MediaKind, MusicApi, Offer, Page, Pages, PlayedFrom, Playlist,
@@ -21,6 +20,7 @@ use music::{
 use serde_json::{Value, json};
 
 use crate::api::{self, Api, Missing, NO_PLAN, Pager, UPGRADE};
+use crate::auth::Credentials;
 use crate::wire;
 
 /// The levels Qobuz streams at, best first.
@@ -50,14 +50,23 @@ pub(crate) const QUALITIES: &[Offer] = &[
 
 /// How many rows a search asks for of each kind.
 const SEARCH_ROWS: usize = 30;
+/// How many rows a search for songs alone asks for. Qobuz can rank an album's own version behind
+/// dozens of remixes and covers, and a song looked up by name has to be among the rows.
+const SONG_ROWS: usize = 100;
+/// How many tracks of a playlist its mosaic is picked from.
+const COVER_ROWS: usize = 50;
 /// How many tracks a playlist write sends at once.
 const WRITE_BATCH: usize = 100;
 /// How many of an artist's tracks the artist page ranks as popular.
 const TOP_TRACKS: usize = 10;
 /// How many of an artist's releases playing the artist reads tracks from.
 const ALBUMS_PLAYED: usize = 20;
-/// How many recent stream grants are kept for the listening reports, which covers the track
-/// playing and the ones fetched ahead of it.
+/// How many of an artist's releases an album page looks through for more by them.
+const RELEASES_COMPARED: usize = 100;
+/// How many requests for one page run at once.
+const LOOKUPS: usize = 4;
+/// How many recent stream grants, and how many plays, are kept for the listening reports, which
+/// covers the track playing and the ones fetched ahead of it.
 const GRANTS_KEPT: usize = 16;
 
 /// A signed-in Qobuz session. Clones share one transport and one set of stream grants.
@@ -69,12 +78,23 @@ pub struct QobuzClient {
 struct Inner {
     api: Api,
     profile: Mutex<UserProfile>,
+    /// The names of the artists whose page was opened, by id.
+    names: Mutex<HashMap<String, String>>,
+    /// The portraits looked up by artist id, since lists ask for the same ones again.
+    portraits: Mutex<HashMap<String, String>>,
     /// What each recent stream was granted at, so a report can name the format and the blob.
     grants: Mutex<VecDeque<(String, Granted)>>,
-    /// The grant each play that started was heard under, by track. A later grant of the same
-    /// track, such as a reload at another quality, leaves it alone, so the play's end is
-    /// reported with the blob its start was.
-    playing: Mutex<HashMap<String, Granted>>,
+    /// The plays whose start was reported and whose end was not, oldest first.
+    playing: Mutex<VecDeque<Playing>>,
+}
+
+/// A play under way, and the grant it is heard under. A later grant of the same track, such as a
+/// reload at another quality, leaves it alone, so the play's end is reported with the blob its
+/// start was.
+struct Playing {
+    track: String,
+    at: SystemTime,
+    granted: Granted,
 }
 
 /// A stream url Qobuz granted for a full track, and what it said of the stream. The url is
@@ -88,6 +108,13 @@ pub(crate) struct Grant {
     pub duration: Option<Duration>,
 }
 
+/// What a listening report needs of a grant.
+#[derive(Clone)]
+struct Granted {
+    format: u64,
+    blob: Option<String>,
+}
+
 impl fmt::Debug for Grant {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Grant")
@@ -98,21 +125,16 @@ impl fmt::Debug for Grant {
     }
 }
 
-/// What a listening report needs of a grant.
-#[derive(Clone)]
-struct Granted {
-    format: u64,
-    blob: Option<String>,
-}
-
 impl QobuzClient {
     pub(crate) fn new(api: Api, profile: UserProfile) -> Self {
         Self {
             inner: Arc::new(Inner {
                 api,
                 profile: Mutex::new(profile),
+                names: Mutex::default(),
+                portraits: Mutex::default(),
                 grants: Mutex::new(VecDeque::new()),
-                playing: Mutex::new(HashMap::new()),
+                playing: Mutex::new(VecDeque::new()),
             }),
         }
     }
@@ -129,6 +151,11 @@ impl QobuzClient {
         self.api().user_id()
     }
 
+    /// The session's sign-in as it stands now.
+    pub(crate) fn credentials(&self) -> Credentials {
+        self.api().credentials()
+    }
+
     /// Checks the stored token with Qobuz and reads the account it belongs to.
     pub(crate) async fn connect(&self) -> Result<UserProfile> {
         let user = self
@@ -141,12 +168,24 @@ impl QobuzClient {
         Ok(profile)
     }
 
+    /// Whether the account's plan streams full tracks, asked of Qobuz each time since a plan can
+    /// run out during a session.
+    async fn subscribed(&self) -> Result<bool> {
+        let user = self
+            .api()
+            .get("user/get", &[("user_id", self.user_id().to_owned())])
+            .await
+            .context("cannot read the qobuz account's plan")?;
+        Ok(wire::streams(&user))
+    }
+
     /// A url for the whole of `track_id` at `quality`, or the best below it the account and the
     /// track allow. Qobuz answers a format a track does not come in with the best it has below
     /// that, so stepping down is only needed when it refuses a format outright. A preview is
     /// never taken for the track: an account whose plan streams no full tracks is `Unsubscribed`,
-    /// and a track Qobuz only previews is `Missing`.
+    /// and a track Qobuz only previews, or only sells, is `Missing`.
     pub(crate) async fn grant(&self, track_id: &str, quality: Quality) -> Result<Grant> {
+        let mut subscribed = false;
         for format in formats(quality.within(QUALITIES)) {
             match self.ask_grant(track_id, *format).await {
                 Ok(Some((grant, granted))) => {
@@ -155,6 +194,14 @@ impl QobuzClient {
                 }
                 Ok(None) => continue,
                 Err(error) if error.is::<Missing>() => continue,
+                // `Unsubscribed` stops the whole queue, so a track that is only not part of a
+                // plan the account does have must not pass for it.
+                Err(error) if error.is::<Unsubscribed>() => {
+                    subscribed = subscribed || self.subscribed().await?;
+                    if !subscribed {
+                        return Err(error);
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -170,16 +217,15 @@ impl QobuzClient {
             .ask_grant(track_id, grant.format)
             .await?
             .with_context(|| format!("qobuz no longer streams {track_id} in full"))?;
-        let codec =
-            |encoding: Option<Encoding>| encoding.map(|encoding| std::mem::discriminant(&encoding));
-        let other_codec = codec(fresh.encoding)
-            .zip(codec(grant.encoding))
+        let other_file = fresh
+            .encoding
+            .zip(grant.encoding)
             .is_some_and(|(fresh, held)| fresh != held);
-        if fresh.format != grant.format || other_codec {
+        if fresh.format != grant.format || other_file {
             bail!(
-                "qobuz now streams {track_id} as format {} rather than {}",
-                fresh.format,
-                grant.format
+                "qobuz now streams {track_id} as {:?} rather than {:?}",
+                fresh,
+                grant
             );
         }
         Ok(fresh.url)
@@ -207,6 +253,36 @@ impl QobuzClient {
         while grants.len() > GRANTS_KEPT {
             grants.pop_front();
         }
+    }
+
+    /// Notes that a play of `track_id` starts now under `granted`.
+    fn begin(&self, track_id: &str, granted: Granted) {
+        let mut playing = lock(&self.inner.playing);
+        playing.push_back(Playing {
+            track: track_id.to_owned(),
+            at: SystemTime::now(),
+            granted,
+        });
+        while playing.len() > GRANTS_KEPT {
+            playing.pop_front();
+        }
+    }
+
+    /// Takes back the grant of the play of `track_id` that started at `started`. The app reports
+    /// starts and ends independently, so when a track repeats, the next play may already have
+    /// begun before this one is finished, and the one that started closest is the one meant.
+    fn finish(&self, track_id: &str, started: SystemTime) -> Option<Granted> {
+        let apart = |at: SystemTime| {
+            at.duration_since(started)
+                .unwrap_or_else(|early| early.duration())
+        };
+        let mut playing = lock(&self.inner.playing);
+        let (index, _) = playing
+            .iter()
+            .enumerate()
+            .filter(|(_, play)| play.track == track_id)
+            .min_by_key(|(_, play)| apart(play.at))?;
+        playing.remove(index).map(|play| play.granted)
     }
 
     fn granted(&self, track_id: &str) -> Option<Granted> {
@@ -250,66 +326,73 @@ impl QobuzClient {
 
     /// Every release Qobuz lists for an artist, newest first.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
-        let rows = self
+        let fields = [
+            ("artist_id", artist_id.to_owned()),
+            ("extra", "albums".to_owned()),
+        ];
+        let albums = self
             .api()
-            .all(
-                "artist/get",
-                "albums",
-                &[
-                    ("artist_id", artist_id.to_owned()),
-                    ("extra", "albums".to_owned()),
-                ],
-            )
+            .all("artist/get", "albums", &fields, wire::album)
             .await
             .with_context(|| format!("cannot load the releases of {artist_id}"))?;
-        let mut albums: Vec<Album> = rows.iter().filter_map(wire::album).collect();
-        albums.sort_by_key(|album| Reverse(album.release_date));
-        Ok(albums)
+        Ok(music::newest_first(albums))
     }
 
     /// The artist's most popular tracks, as Qobuz ranks a search for their name, keeping only
-    /// tracks they perform.
-    async fn top_tracks(&self, artist_id: &str, name: &str) -> Result<Vec<Track>> {
+    /// tracks they perform. The name is known already when the artist's page has just opened.
+    async fn top_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let known = lock(&self.inner.names).get(artist_id).cloned();
+        let name = match known {
+            Some(name) => name,
+            None => wire::text(&self.artist_value(artist_id, 0).await?["name"]).unwrap_or_default(),
+        };
         if name.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let found = self.search_raw(name, Some("tracks"), 50).await?;
+        let found = self.search_raw(&name, Some("tracks"), 50).await?;
         let (rows, _) = wire::page(&found, "tracks");
         Ok(rows
             .iter()
             .filter(|row| wire::id(&row["performer"]["id"]).as_deref() == Some(artist_id))
-            .filter_map(|row| wire::track(row, None))
+            .filter_map(listed_track)
             .take(TOP_TRACKS)
             .collect())
     }
 
     async fn album_value(&self, album_id: &str) -> Result<(Value, Vec<Track>)> {
-        let (album, rows) = self
+        let fields = [("album_id", album_id.to_owned())];
+        let (album, tracks) = self
             .api()
-            .listing("album/get", "tracks", &[("album_id", album_id.to_owned())])
+            .listing("album/get", "tracks", &fields, |album, row| {
+                wire::track(row, Some(album))
+            })
             .await
             .with_context(|| format!("cannot load the qobuz album {album_id}"))?;
-        let tracks = rows
-            .iter()
-            .filter_map(|row| wire::track(row, Some(&album)))
-            .collect();
         Ok((album, wire::shared(tracks)))
     }
 
-    /// A playlist's header and every row of it, each row keeping the id Qobuz knows that one
-    /// entry by, which is what removing it takes.
-    async fn playlist_rows(&self, playlist_id: &str) -> Result<(Value, Vec<Value>)> {
-        let fields = [
-            ("playlist_id", playlist_id.to_owned()),
-            ("extra", "tracks".to_owned()),
-        ];
+    /// A playlist's header and what `read` makes of each of its rows.
+    async fn playlist_rows<T: Send>(
+        &self,
+        playlist_id: &str,
+        read: impl Fn(&Value) -> Option<T> + Send + Sync,
+    ) -> Result<(Value, Vec<T>)> {
         self.api()
-            .listing("playlist/get", "tracks", &fields)
+            .listing(
+                "playlist/get",
+                "tracks",
+                &playlist_fields(playlist_id),
+                |_, row| read(row),
+            )
             .await
             .with_context(|| format!("cannot load the qobuz playlist {playlist_id}"))
     }
 
-    async fn favorites(&self, kind: &str) -> Result<Vec<Value>> {
+    async fn favorites<T: Send>(
+        &self,
+        kind: &str,
+        read: fn(&Value) -> Option<T>,
+    ) -> Result<Vec<T>> {
         self.api()
             .all(
                 "favorite/getUserFavorites",
@@ -318,6 +401,7 @@ impl QobuzClient {
                     ("type", kind.to_owned()),
                     ("user_id", self.user_id().to_owned()),
                 ],
+                read,
             )
             .await
             .with_context(|| format!("cannot load the favorite {kind}"))
@@ -328,7 +412,7 @@ impl QobuzClient {
     fn favorites_paged<T: Send + 'static>(
         &self,
         kind: &'static str,
-        read: fn(&Value) -> Option<T>,
+        read: fn(&[Value]) -> Vec<T>,
     ) -> Pages<T> {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         let client = self.clone();
@@ -339,22 +423,23 @@ impl QobuzClient {
             ];
             let mut pager = Pager::default();
             loop {
-                let page = client
-                    .api()
-                    .page("favorite/getUserFavorites", kind, &fields, pager.offset)
-                    .await
-                    .with_context(|| format!("cannot load the favorite {kind}"));
-                let rows = match page {
-                    Ok((_, rows)) => rows,
+                let page = tokio::select! {
+                    () = sender.closed() => return,
+                    page = client
+                        .api()
+                        .page("favorite/getUserFavorites", kind, &fields, pager.offset) => page,
+                };
+                let page = page.with_context(|| format!("cannot load the favorite {kind}"));
+                let taken = match page.and_then(|(_, rows)| pager.take(rows)) {
+                    Ok(taken) => taken,
                     Err(error) => {
                         sender.send(Err(error)).await.ok();
                         return;
                     }
                 };
-                let taken = pager.take(rows);
                 let page = Page {
                     total: taken.total,
-                    items: taken.items.iter().filter_map(read).collect(),
+                    items: read(&taken.items),
                 };
                 if sender.send(Ok(page)).await.is_err() || !taken.more {
                     return;
@@ -382,10 +467,7 @@ impl QobuzClient {
         let (playlists, _) = wire::page(answer, "playlists");
         let (artists, _) = wire::page(answer, "artists");
         Found {
-            tracks: Ok(tracks
-                .iter()
-                .filter_map(|row| wire::track(row, None))
-                .collect()),
+            tracks: Ok(tracks.iter().filter_map(listed_track).collect()),
             albums: Ok(albums.iter().filter_map(wire::album).collect()),
             playlists: Ok(playlists
                 .iter()
@@ -432,12 +514,9 @@ impl MusicApi for QobuzClient {
     async fn artist(&self, artist_id: &str) -> Result<Artist> {
         let value = self.artist_value(artist_id, 50).await?;
         let name = wire::text(&value["name"]).unwrap_or_default();
-        let mut albums: Vec<Album> = wire::page(&value, "albums")
-            .0
-            .iter()
-            .filter_map(wire::album)
-            .collect();
-        albums.sort_by_key(|album| Reverse(album.release_date));
+        lock(&self.inner.names).insert(artist_id.to_owned(), name.clone());
+        let (albums, _) = wire::page(&value, "albums");
+        let albums = music::newest_first(albums.iter().filter_map(wire::album).collect());
         Ok(Artist {
             cover_large: wire::artist_picture(&value, true),
             biography: wire::biography(&value),
@@ -448,12 +527,8 @@ impl MusicApi for QobuzClient {
     }
 
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let value = self.artist_value(artist_id, 0).await?;
-        let name = wire::text(&value["name"]).unwrap_or_default();
-        let (albums, top_tracks) = tokio::join!(
-            self.artist_albums(artist_id),
-            self.top_tracks(artist_id, &name)
-        );
+        let (albums, top_tracks) =
+            tokio::join!(self.artist_albums(artist_id), self.top_tracks(artist_id));
         Ok(ArtistCatalogue {
             albums: albums?,
             top_tracks: top_tracks.unwrap_or_else(|error| {
@@ -474,7 +549,7 @@ impl MusicApi for QobuzClient {
             .collect();
         let albums = futures::stream::iter(catalogue.albums.into_iter().take(ALBUMS_PLAYED))
             .map(|album| async move { self.album_tracks(album.id.as_str()).await })
-            .buffered(4)
+            .buffered(LOOKUPS)
             .collect::<Vec<_>>()
             .await;
         for album in albums.into_iter().flatten() {
@@ -499,29 +574,46 @@ impl MusicApi for QobuzClient {
         })
     }
 
+    /// Answers from the portraits already looked up first. An artist Qobuz will not answer for is
+    /// left out.
     async fn artist_images(&self, ids: Vec<String>) -> Result<HashMap<String, String>> {
-        Ok(futures::stream::iter(ids)
+        let ids: HashSet<String> = ids.into_iter().collect();
+        let mut images = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let known = lock(&self.inner.portraits);
+            for id in ids {
+                match known.get(&id) {
+                    Some(portrait) => {
+                        images.insert(id, portrait.clone());
+                    }
+                    None => missing.push(id),
+                }
+            }
+        }
+        let found: Vec<(String, String)> = futures::stream::iter(missing)
             .map(|id| async move {
                 let value = self.artist_value(&id, 0).await.ok()?;
                 Some((id, wire::artist_picture(&value, false)?))
             })
-            .buffer_unordered(4)
+            .buffer_unordered(LOOKUPS)
             .filter_map(std::future::ready)
             .collect()
-            .await)
+            .await;
+        lock(&self.inner.portraits).extend(found.iter().cloned());
+        images.extend(found);
+        Ok(images)
     }
 
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        let rows = self.favorites("tracks").await?;
-        Ok(wire::shared(
-            rows.iter()
-                .filter_map(|row| wire::track(row, None))
-                .collect(),
-        ))
+        let tracks = self.favorites("tracks", listed_track).await?;
+        Ok(wire::shared(tracks))
     }
 
     async fn saved_tracks_paged(&self) -> Result<Pages<Track>> {
-        Ok(self.favorites_paged("tracks", |row| wire::track(row, None)))
+        Ok(self.favorites_paged("tracks", |rows| {
+            wire::shared(rows.iter().filter_map(listed_track).collect())
+        }))
     }
 
     async fn set_track_saved(&self, track_id: &str, saved: bool) -> Result<()> {
@@ -543,17 +635,12 @@ impl MusicApi for QobuzClient {
         let Some(granted) = self.granted(track_id) else {
             return Ok(());
         };
-        lock(&self.inner.playing).insert(track_id.to_owned(), granted.clone());
+        self.begin(track_id, granted.clone());
         let events = json!([{
             "user_id": number(self.user_id())?,
             "track_id": number(track_id)?,
             "date": api::now(),
             "format_id": granted.format,
-            "intent": "stream",
-            "sample": false,
-            "online": true,
-            "local": false,
-            "purchase": false,
         }]);
         self.api()
             .post(
@@ -569,8 +656,8 @@ impl MusicApi for QobuzClient {
     /// It needs the blob Qobuz handed out with the stream's url, so a stream of a url this
     /// session never asked for, or one that played for under a second, is not reported.
     async fn streamed(&self, stream: Stream) -> Result<()> {
-        let started_under = lock(&self.inner.playing).remove(&stream.track_id);
-        let Some(blob) = started_under
+        let Some(blob) = self
+            .finish(&stream.track_id, stream.started)
             .or_else(|| self.granted(&stream.track_id))
             .and_then(|granted| granted.blob)
         else {
@@ -594,7 +681,7 @@ impl MusicApi for QobuzClient {
                 "duration": played,
             }],
             "renderer_context": {
-                "software_version": concat!("Sonora/", env!("CARGO_PKG_VERSION")),
+                "software_version": format!("Sonora/{}", agent::version()),
             },
         });
         self.api()
@@ -605,19 +692,15 @@ impl MusicApi for QobuzClient {
     }
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
-        let rows = self
-            .api()
+        self.api()
             .all(
                 "playlist/getUserPlaylists",
                 "playlists",
                 &[("user_id", self.user_id().to_owned())],
+                |row| wire::playlist(row, self.user_id()),
             )
             .await
-            .context("cannot load the qobuz playlists")?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| wire::playlist(row, self.user_id()))
-            .collect())
+            .context("cannot load the qobuz playlists")
     }
 
     async fn create_playlist(&self, name: &str) -> Result<String> {
@@ -717,8 +800,10 @@ impl MusicApi for QobuzClient {
         playlist_id: &str,
         track_ids: &[String],
     ) -> Result<()> {
-        let (_, rows) = self.playlist_rows(playlist_id).await?;
-        let entries = entries_of(&rows, track_ids);
+        let wanted: HashSet<&str> = track_ids.iter().map(String::as_str).collect();
+        let (_, entries) = self
+            .playlist_rows(playlist_id, |row| entry_of(row, &wanted))
+            .await?;
         if entries.is_empty() {
             return Ok(());
         }
@@ -738,16 +823,13 @@ impl MusicApi for QobuzClient {
     }
 
     async fn saved_albums(&self) -> Result<Vec<Album>> {
-        Ok(self
-            .favorites("albums")
-            .await?
-            .iter()
-            .filter_map(wire::album)
-            .collect())
+        self.favorites("albums", wire::album).await
     }
 
     async fn saved_albums_paged(&self) -> Result<Pages<Album>> {
-        Ok(self.favorites_paged("albums", wire::album))
+        Ok(self.favorites_paged("albums", |rows| {
+            rows.iter().filter_map(wire::album).collect()
+        }))
     }
 
     async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
@@ -755,12 +837,13 @@ impl MusicApi for QobuzClient {
     }
 
     async fn saved_artists(&self) -> Result<Vec<SavedArtist>> {
-        Ok(self
-            .favorites("artists")
-            .await?
-            .iter()
-            .filter_map(wire::saved_artist)
-            .collect())
+        self.favorites("artists", wire::saved_artist).await
+    }
+
+    async fn saved_artists_paged(&self) -> Result<Pages<SavedArtist>> {
+        Ok(self.favorites_paged("artists", |rows| {
+            rows.iter().filter_map(wire::saved_artist).collect()
+        }))
     }
 
     async fn set_artist_saved(&self, artist_id: &str, saved: bool) -> Result<()> {
@@ -803,14 +886,15 @@ impl MusicApi for QobuzClient {
         let Some(artist_id) = artist_id else {
             return Ok(AlbumCatalogue::default());
         };
-        let value = self.artist_value(artist_id, 30).await?;
-        let mut also_like: Vec<Album> = wire::page(&value, "albums")
-            .0
-            .iter()
-            .filter_map(wire::album)
-            .filter(|album| album.id.as_str() != album_id)
-            .collect();
-        also_like.sort_by_key(|album| Reverse(album.release_date));
+        let value = self.artist_value(artist_id, RELEASES_COMPARED).await?;
+        let (releases, _) = wire::page(&value, "albums");
+        let mut also_like = music::newest_first(
+            releases
+                .iter()
+                .filter_map(wire::album)
+                .filter(|album| album.id.as_str() != album_id)
+                .collect(),
+        );
         also_like.truncate(music::SUGGESTIONS);
         Ok(AlbumCatalogue {
             also_like,
@@ -819,12 +903,8 @@ impl MusicApi for QobuzClient {
     }
 
     async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {
-        let (header, rows) = self.playlist_rows(playlist_id).await?;
-        let tracks = wire::shared(
-            rows.iter()
-                .filter_map(|row| wire::track(row, None))
-                .collect(),
-        );
+        let (header, tracks) = self.playlist_rows(playlist_id, listed_track).await?;
+        let tracks = wire::shared(tracks);
         let mut playlist = wire::playlist(&header, self.user_id())
             .with_context(|| format!("cannot read the qobuz playlist {playlist_id}"))?;
         if playlist.track_count == 0 {
@@ -844,13 +924,23 @@ impl MusicApi for QobuzClient {
         Ok(self.playlist(playlist_id).await?.tracks)
     }
 
+    /// Read from the first rows alone, which hold enough distinct covers for a mosaic, so a long
+    /// playlist is not downloaded whole to draw four squares.
     async fn playlist_covers(&self, playlist_id: &str, wanted: usize) -> Result<Vec<String>> {
-        let tracks = self.playlist_tracks(playlist_id).await?;
+        let mut fields = playlist_fields(playlist_id).to_vec();
+        fields.push(("limit", COVER_ROWS.to_string()));
+        let value = self
+            .api()
+            .get("playlist/get", &fields)
+            .await
+            .with_context(|| format!("cannot load the qobuz playlist {playlist_id}"))?;
+        let (rows, _) = wire::page(&value, "tracks");
+        let tracks: Vec<Track> = rows.iter().filter_map(listed_track).collect();
         Ok(distinct_covers(&tracks, wanted))
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
-        let answer = self.search_raw(query, Some("tracks"), SEARCH_ROWS).await?;
+        let answer = self.search_raw(query, Some("tracks"), SONG_ROWS).await?;
         self.found(&answer).tracks
     }
 
@@ -875,38 +965,34 @@ impl MusicApi for QobuzClient {
     async fn search_all(&self, query: &str) -> Found {
         match self.search_raw(query, None, SEARCH_ROWS).await {
             Ok(answer) => self.found(&answer),
-            Err(error) => failed(&error),
+            Err(error) => Found::failed(error),
         }
     }
 
+    /// The one search answers every kind at once, so nothing lands early.
     async fn search_with_preview(
         &self,
         query: &str,
-        preview: tokio::sync::mpsc::Sender<SearchPart>,
+        _preview: tokio::sync::mpsc::Sender<SearchPart>,
     ) -> Found {
-        let found = self.search_all(query).await;
-        let parts = [
-            found.tracks.as_ref().ok().cloned().map(SearchPart::Tracks),
-            found.albums.as_ref().ok().cloned().map(SearchPart::Albums),
-            found
-                .artists
-                .as_ref()
-                .ok()
-                .cloned()
-                .map(SearchPart::Artists),
-            found
-                .playlists
-                .as_ref()
-                .ok()
-                .cloned()
-                .map(SearchPart::Playlists),
-        ];
-        for part in parts.into_iter().flatten() {
-            if preview.send(part).await.is_err() {
-                break;
-            }
-        }
-        found
+        self.search_all(query).await
+    }
+}
+
+#[async_trait]
+impl PlaylistVisibility for QobuzClient {
+    async fn set_playlist_public(&self, playlist_id: &str, public: bool) -> Result<()> {
+        self.api()
+            .post(
+                "playlist/update",
+                &[
+                    ("playlist_id", playlist_id.to_owned()),
+                    ("is_public", public.to_string()),
+                ],
+            )
+            .await
+            .context("cannot change the qobuz playlist's visibility")?;
+        Ok(())
     }
 }
 
@@ -940,9 +1026,8 @@ fn formats(quality: Quality) -> &'static [u64] {
     }
 }
 
-/// A full-track grant out of a `track/getFileUrl` answer to a request for `asked`. An account
-/// with no streaming plan is `Unsubscribed` whatever else the answer says, since no other track
-/// will play either. `None` for a preview, or for no url at all, so the caller tries the next
+/// A full-track grant out of a `track/getFileUrl` answer to a request for `asked`. An answer that
+/// names the account's plan as the reason is `Unsubscribed` whatever else it says. `None` for a preview, or for no url at all, so the caller tries the next
 /// format down.
 fn read_grant(answer: &Value, asked: u64) -> Result<Option<(Grant, Granted)>> {
     let unplanned = answer["restrictions"]
@@ -1002,13 +1087,25 @@ fn truthy(flag: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// The entry ids of every row of `rows` that holds one of `track_ids`.
-fn entries_of(rows: &[Value], track_ids: &[String]) -> Vec<String> {
-    let wanted: HashSet<&str> = track_ids.iter().map(String::as_str).collect();
-    rows.iter()
-        .filter(|row| wire::id(&row["id"]).is_some_and(|id| wanted.contains(id.as_str())))
-        .filter_map(|row| wire::id(&row["playlist_track_id"]))
-        .collect()
+/// The id Qobuz knows one entry of a playlist by, which is what removing it takes, when the row
+/// holds one of the tracks `wanted`.
+fn entry_of(row: &Value, wanted: &HashSet<&str>) -> Option<String> {
+    wanted
+        .contains(wire::id(&row["id"])?.as_str())
+        .then(|| wire::id(&row["playlist_track_id"]))?
+}
+
+/// A track of a listing that names each track's album.
+fn listed_track(row: &Value) -> Option<Track> {
+    wire::track(row, None)
+}
+
+/// What asks for a playlist together with its tracks.
+fn playlist_fields(playlist_id: &str) -> [(&'static str, String); 2] {
+    [
+        ("playlist_id", playlist_id.to_owned()),
+        ("extra", "tracks".to_owned()),
+    ]
 }
 
 /// An id Qobuz wants as a number in a report.
@@ -1042,26 +1139,12 @@ fn iso_8601(seconds: u64) -> String {
         .to_string()
 }
 
-/// A search that failed, the failure standing for every kind.
-fn failed(error: &anyhow::Error) -> Found {
-    let error = || anyhow!("{error:#}");
-    Found {
-        tracks: Err(error()),
-        albums: Err(error()),
-        playlists: Err(error()),
-        artists: Err(error()),
-        mixed: None,
-    }
-}
-
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use serde_json::json;
 
     use super::*;
@@ -1108,10 +1191,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_account_without_a_plan_is_unsubscribed() {
-        let server = Server::start(vec![(
-            200,
-            json!({"url": "https://cdn.test/preview", "sample": true, "restrictions": [{"code": "UserUncredentialed"}]}),
-        )]);
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"url": "https://cdn.test/preview", "sample": true, "restrictions": [{"code": "UserUncredentialed"}]}),
+            ),
+            (200, json!({"id": 42, "credential": {"parameters": false}})),
+        ]);
         let error = client(&server)
             .grant("99", Quality::Lossless)
             .await
@@ -1120,7 +1206,20 @@ mod tests {
             error.downcast_ref::<Unsubscribed>(),
             Some(&Unsubscribed { upgrade: UPGRADE })
         );
-        assert_eq!(server.sent().len(), 1);
+        assert_eq!(server.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_track_only_for_sale_does_not_pass_for_a_missing_plan() {
+        let refused = json!({"sample": true, "restrictions": [{"code": "TrackRestrictedByPurchaseCredentials"}, {"code": "UserUncredentialed"}]});
+        let account = json!({"id": 42, "credential": {"parameters": {"lossless_streaming": true}}});
+        let server = Server::start(vec![(200, refused.clone()), (200, account), (200, refused)]);
+        let error = client(&server)
+            .grant("99", Quality::Lossless)
+            .await
+            .unwrap_err();
+        assert!(error.is::<Missing>());
+        assert!(!error.is::<Unsubscribed>());
     }
 
     #[tokio::test]
@@ -1191,15 +1290,60 @@ mod tests {
         assert!(sent[2].contains("2023-11-14T22:13:20Z"));
     }
 
+    /// The next lap of a repeated track can begin before the last one is reported, and each end
+    /// still goes out under the blob of its own start.
+    #[test]
+    fn plays_of_one_track_are_told_apart_by_when_they_started() {
+        let server = Server::start(Vec::new());
+        let client = client(&server);
+        let granted = |blob: &str| Granted {
+            format: 6,
+            blob: Some(blob.to_owned()),
+        };
+        let first = SystemTime::now();
+        client.begin("99", granted("first"));
+        std::thread::sleep(Duration::from_millis(20));
+        let second = SystemTime::now();
+        client.begin("99", granted("second"));
+        client.begin("7", granted("other"));
+        let blob = |started| client.finish("99", started)?.blob;
+        assert_eq!(blob(first).as_deref(), Some("first"));
+        assert_eq!(blob(second).as_deref(), Some("second"));
+        assert_eq!(blob(second), None);
+    }
+
+    #[tokio::test]
+    async fn a_plan_that_cannot_be_read_is_not_a_missing_one() {
+        let server = Server::start(vec![
+            (
+                200,
+                json!({"sample": true, "restrictions": [{"code": "UserUncredentialed"}]}),
+            ),
+            (429, Value::Null),
+        ]);
+        let error = client(&server)
+            .grant("99", Quality::Lossless)
+            .await
+            .unwrap_err();
+        assert!(error.is::<music::Throttled>());
+        assert!(!error.is::<Unsubscribed>());
+    }
+
     #[test]
     fn removal_names_playlist_entries_rather_than_tracks() {
-        let rows = vec![
+        let rows = [
             json!({"id": 1, "playlist_track_id": 100}),
             json!({"id": 2, "playlist_track_id": 200}),
             json!({"id": 1, "playlist_track_id": 300}),
         ];
-        assert_eq!(entries_of(&rows, &["1".to_owned()]), ["100", "300"]);
-        assert!(entries_of(&rows, &["9".to_owned()]).is_empty());
+        let entries = |id: &'static str| -> Vec<String> {
+            let wanted = HashSet::from([id]);
+            rows.iter()
+                .filter_map(|row| entry_of(row, &wanted))
+                .collect()
+        };
+        assert_eq!(entries("1"), ["100", "300"]);
+        assert!(entries("9").is_empty());
     }
 
     #[test]
@@ -1295,7 +1439,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_renewal_in_another_codec_is_refused_even_without_a_format() {
+    async fn a_renewal_as_another_file_is_refused_even_without_a_format() {
         let server = Server::start(vec![
             (
                 200,

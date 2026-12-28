@@ -9,37 +9,6 @@ use ui::{Button, Field, Form, Input, Modal};
 
 type Action = Rc<dyn Fn(&(), &mut Window, &mut App)>;
 
-/// Who a credentials form signs in to: the account's slug, and for a provider that is one
-/// service rather than a server of the user's own, its name and the address it always signs in
-/// at, so the form asks for the account alone.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Asking {
-    pub(crate) slug: &'static str,
-    service: Option<(&'static str, String)>,
-}
-
-impl Asking {
-    /// The form for the account `slug` of the provider `name`, from the credentials method the
-    /// provider offers. A method that names its address already is a service's.
-    pub(crate) fn new(slug: &'static str, name: &'static str, method: &SignIn) -> Self {
-        let service = match method {
-            SignIn::Credentials { server, .. } if !server.trim().is_empty() => {
-                Some((name, server.clone()))
-            }
-            _ => None,
-        };
-        Self { slug, service }
-    }
-
-    /// The form for a server of the user's own, such as when editing its stored sign-in.
-    pub(crate) fn server(slug: &'static str) -> Self {
-        Self {
-            slug,
-            service: None,
-        }
-    }
-}
-
 /// The fields of a sign-in to a server of the user's own: its address, the username, the
 /// password and the name the user gives the connection. The screen that offers the sign-in
 /// keeps them, so what is typed survives a redraw.
@@ -91,17 +60,6 @@ impl Credentials {
         }
     }
 
-    /// Names the account field for what `asking` signs in to, so a screen reader asks for an
-    /// email where the form does.
-    pub(crate) fn ask(&self, asking: &Asking, cx: &mut App) {
-        let name = match asking.service {
-            Some(_) => "login-email-hint",
-            None => "login-username-hint",
-        };
-        self.username
-            .update(cx, |input, cx| input.set_name(Some(name.into()), cx));
-    }
-
     /// Empties every field and clears the missing marks.
     pub(crate) fn clear(&self, cx: &mut App) {
         for field in self.all() {
@@ -112,17 +70,12 @@ impl Credentials {
         }
     }
 
-    /// The sign-in typed for the account `asking` names, or `None` while a field it needs is
-    /// missing. A service's own address stands in for the one a server asks for.
+    /// The sign-in typed for the account `slug`, or `None` while a field it needs is missing.
     /// A Jellyfin account may have no password, and leaving out both the username and the
     /// password of a new Jellyfin sign-in asks for Quick Connect. An edit of a stored sign-in
     /// (`editing`) may leave the password empty to keep the stored one.
-    pub(crate) fn filled(&self, asking: &Asking, editing: bool, cx: &App) -> Option<SignIn> {
-        let slug = asking.slug;
-        let server = match &asking.service {
-            Some((_, address)) => address.clone(),
-            None => self.server.read(cx).text().to_string(),
-        };
+    pub(crate) fn filled(&self, slug: &str, editing: bool, cx: &App) -> Option<SignIn> {
+        let server = self.server.read(cx).text().to_string();
         let username = self.username.read(cx).text().to_string();
         let password = self.password.read(cx).text().to_string();
         let name = self.name.read(cx).text().trim().to_string();
@@ -161,14 +114,11 @@ impl Credentials {
 
 /// The dialog that asks for a server's address, the account on it and a name for the
 /// connection. A new Jellyfin sign-in also offers Quick Connect, which needs only the address.
-/// The same dialog edits a stored sign-in. A service that names its own address asks for the
-/// account alone.
+/// The same dialog edits a stored sign-in.
 #[derive(IntoElement)]
 pub(crate) struct CredentialsPrompt {
     fields: Credentials,
     provider: &'static str,
-    /// The name of the service signing in, for a provider that names its own address.
-    service: Option<&'static str>,
     editing: bool,
     submit: Option<Action>,
     cancel: Option<Action>,
@@ -179,20 +129,16 @@ impl CredentialsPrompt {
         Self {
             fields: fields.clone(),
             provider: "subsonic",
-            service: None,
             editing: false,
             submit: None,
             cancel: None,
         }
     }
 
-    /// Names who signs in, from the form's `Asking`: its provider, and the service when it names
-    /// its own address. With none the default Subsonic form shows.
-    pub(crate) fn asking(mut self, asking: Option<&Asking>) -> Self {
-        if let Some(asking) = asking {
-            self.provider = asking.slug;
-            self.service = asking.service.as_ref().map(|(name, _)| *name);
-        }
+    /// Names the provider signing in, whose title and explanation the dialog shows.
+    /// Subsonic's is the default.
+    pub(crate) fn provider(mut self, slug: &'static str) -> Self {
+        self.provider = slug;
         self
     }
 
@@ -225,27 +171,18 @@ impl RenderOnce for CredentialsPrompt {
         let Self {
             fields,
             provider,
-            service,
             editing,
             submit,
             cancel,
         } = self;
         let jellyfin = music::credentials::kind(provider) == "jellyfin";
-        let (title, detail) = match (editing, service, jellyfin) {
-            (true, _, _) => (t!("login-server-edit-title"), None),
-            (false, Some(name), _) => (
-                t!("login-service-title", provider = name),
-                Some(t!("login-service-detail", provider = name)),
-            ),
-            (false, None, true) => (
+        let (title, detail) = match (editing, jellyfin) {
+            (true, _) => (t!("login-server-edit-title"), None),
+            (false, true) => (
                 t!("login-jellyfin-title"),
                 Some(t!("login-jellyfin-detail")),
             ),
-            (false, None, false) => (t!("login-server-title"), Some(t!("login-server-detail"))),
-        };
-        let username_label = match service {
-            Some(_) => t!("login-email-hint"),
-            None => t!("login-username-hint"),
+            (false, false) => (t!("login-server-title"), Some(t!("login-server-detail"))),
         };
         let submit_label = match editing {
             true => t!("common-save"),
@@ -261,15 +198,10 @@ impl RenderOnce for CredentialsPrompt {
                 let blank = |field: &Entity<Input>| field.read(cx).text().is_empty();
                 let quick =
                     jellyfin && !editing && blank(&fields.username) && blank(&fields.password);
-                let needed = match (service.is_some(), jellyfin, quick, editing) {
-                    (true, _, _, _) => vec![&fields.username, &fields.password],
-                    (false, true, true, _) => vec![&fields.server],
-                    (false, true, false, _) | (false, false, _, true) => {
-                        vec![&fields.server, &fields.username]
-                    }
-                    (false, false, _, false) => {
-                        vec![&fields.server, &fields.username, &fields.password]
-                    }
+                let needed = match (jellyfin, quick, editing) {
+                    (true, true, _) => vec![&fields.server],
+                    (true, false, _) | (false, _, true) => vec![&fields.server, &fields.username],
+                    (false, _, false) => vec![&fields.server, &fields.username, &fields.password],
                 };
                 if !fields.check(&needed, window, cx) {
                     return;
@@ -310,16 +242,14 @@ impl RenderOnce for CredentialsPrompt {
             .close_button()
             .child(
                 Form::new("server-form")
-                    .when(service.is_none(), |form| {
-                        form.field(
-                            Field::new(&fields.server, cx)
-                                .label(t!("common-server-address"))
-                                .required(true),
-                        )
-                    })
+                    .field(
+                        Field::new(&fields.server, cx)
+                            .label(t!("common-server-address"))
+                            .required(true),
+                    )
                     .field(
                         Field::new(&fields.username, cx)
-                            .label(username_label)
+                            .label(t!("login-username-hint"))
                             .required(!jellyfin || editing),
                     )
                     .field(
@@ -328,9 +258,7 @@ impl RenderOnce for CredentialsPrompt {
                             .required(!jellyfin && !editing)
                             .when(editing, |field| field.note(t!("login-password-keep"))),
                     )
-                    .when(service.is_none(), |form| {
-                        form.field(Field::new(&fields.name, cx).label(t!("login-connection-name")))
-                    })
+                    .field(Field::new(&fields.name, cx).label(t!("login-connection-name")))
                     .on_submit(move |_, window, cx| submitted(&(), window, cx))
                     .on_dismiss(dismiss.clone()),
             )

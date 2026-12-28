@@ -17,7 +17,8 @@ use engine::{self, Fetch, Loudness};
 use music::{Ask, Encoding, PlaybackFactory, TrackId};
 use reqwest::header::HeaderMap;
 use rodio::Source as _;
-use sound::decode::{Decoded, Media};
+use serde_json::Value;
+use sound::decode::{self, Decoded, Media};
 use sound::ranged::{self, Address, Resuming};
 use sound::stream::{self, Stream};
 
@@ -25,16 +26,12 @@ use crate::api::Expired;
 use crate::client::{Grant, QobuzClient};
 use crate::wire;
 
-/// How long a stream's server may take to accept a connection, and to send the next bytes once
-/// it has, matching the media client every other provider streams through.
-const MEDIA_CONNECT: Duration = Duration::from_secs(5);
-const MEDIA_STALL: Duration = Duration::from_secs(8);
-
-/// How many redirects a stream may take, as reqwest allows by default.
-const MEDIA_REDIRECTS: usize = 10;
-
 /// How long a track may take to arrive as far as the preroll before its load fails.
 const PRIMING: Duration = Duration::from_secs(20);
+
+/// How long a track's own listing may take. It only adds how loud the track is, which is not
+/// worth holding up the music for.
+const LISTING: Duration = Duration::from_secs(3);
 
 /// The most one Qobuz track may spool. 24-bit FLAC at 192 kHz runs to about 40 MB a minute, so
 /// this holds more than an hour and a half of it. On a 32-bit target it is as much as a size
@@ -95,10 +92,7 @@ impl ranged::Renew for Renewal {
 /// Starts a playback engine for a session, which is what a [`music::ProviderSession`] hands
 /// the app.
 pub fn factory(client: QobuzClient) -> Arc<dyn PlaybackFactory> {
-    let media = media().unwrap_or_else(|error| {
-        log::warn!("qobuz: cannot build the media client, streaming through another: {error:#}");
-        ranged::media("qobuz", || client.http().clone())
-    });
+    let media = ranged::media("qobuz", || client.http().clone());
     engine::factory(move |_| Qobuz {
         client: client.clone(),
         media: media.clone(),
@@ -125,6 +119,16 @@ impl Qobuz {
         let file = ranged::File::detect(&stream, reach);
         Ok((stream, file))
     }
+
+    /// The track's own listing, or `None` when it fails or takes longer than `LISTING`.
+    async fn listing(&self, id: &str) -> Option<Value> {
+        tokio::time::timeout(LISTING, self.client.track_value(id))
+            .await
+            .context("the listing took too long")
+            .flatten()
+            .inspect_err(|error| log::debug!("qobuz: no loudness for {id}: {error:#}"))
+            .ok()
+    }
 }
 
 #[async_trait]
@@ -136,28 +140,28 @@ impl Fetch for Qobuz {
     }
 
     /// Asks for the chosen quality, or the best below it the account and the track allow, and
-    /// reads the track's loudness beside it, so neither round trip waits on the other. The
-    /// download then waits only for the preroll, and for that no longer than `PRIMING`.
+    /// starts the download, which is waited for only as far as the preroll and no longer than
+    /// `PRIMING`. The track's loudness is read beside all of that, so it seldom adds to the wait
+    /// and never by more than `LISTING`.
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
-        let (grant, listing) = tokio::join!(
-            self.client.grant(id, ask.quality),
-            self.client.track_value(id)
-        );
-        let grant = grant?;
-        let listing = listing
-            .inspect_err(|error| log::debug!("qobuz: no loudness for {id}: {error:#}"))
-            .ok();
-        log::info!("qobuz: {id} streams as {:?}", grant.encoding);
-        let renewal = Arc::new(Renewal {
-            client: self.client.clone(),
-            id: id.to_owned(),
-            grant: grant.clone(),
-        });
-        let url = grant.url.clone();
-        let (stream, file) = tokio::time::timeout(PRIMING, self.arrive(id, url, renewal))
-            .await
-            .context("the qobuz track did not start arriving in time")??;
+        let start = async {
+            let grant = self.client.grant(id, ask.quality).await?;
+            let renewal = Arc::new(Renewal {
+                client: self.client.clone(),
+                id: id.to_owned(),
+                grant: grant.clone(),
+            });
+            let arriving = self.arrive(id, grant.url.clone(), renewal);
+            let (stream, file) = tokio::time::timeout(PRIMING, arriving)
+                .await
+                .context("the qobuz track did not start arriving in time")??;
+            anyhow::Ok((grant, stream, file))
+        };
+        let listing = async { Ok(self.listing(id).await) };
+        let ((grant, stream, file), listing) = tokio::try_join!(start, listing)?;
+        let encoding = encoding(&grant, &stream);
+        log::info!("qobuz: {id} arrives as {encoding:?}");
         let listed = listing.as_ref();
         Ok(Loaded {
             stream,
@@ -168,7 +172,7 @@ impl Fetch for Qobuz {
                     .map(Duration::from_secs)
             }),
             loudness: listed.and_then(wire::loudness),
-            encoding: grant.encoding,
+            encoding,
         })
     }
 
@@ -247,10 +251,7 @@ impl Fetch for Qobuz {
             decoder.channels()
         );
         if at.is_zero() {
-            return Some((
-                Decoded::trimmed(decoder, Duration::ZERO, None),
-                Duration::ZERO,
-            ));
+            return Some((Decoded::new(decoder), Duration::ZERO));
         }
         if let Err(error) = decoder.try_seek(at) {
             log::warn!(
@@ -259,31 +260,23 @@ impl Fetch for Qobuz {
             );
             return None;
         }
-        Some((Decoded::trimmed(decoder, Duration::ZERO, None), at))
+        Some((Decoded::new(decoder), at))
     }
 }
 
-/// The http client a stream's bytes come through. A signed url is a credential, so it never
-/// rides along as a `Referer`, and a redirect off https is not followed.
-fn media() -> Result<reqwest::Client> {
-    let redirects = reqwest::redirect::Policy::custom(|attempt| {
-        match attempt.url().scheme() == "https" && attempt.previous().len() < MEDIA_REDIRECTS {
-            true => attempt.follow(),
-            false => attempt.stop(),
-        }
-    });
-    music::tls::preconfigure(reqwest::Client::builder())
-        .connect_timeout(MEDIA_CONNECT)
-        .read_timeout(MEDIA_STALL)
-        .referer(false)
-        .redirect(redirects)
-        .build()
-        .context("cannot build the qobuz media client")
+/// How the stream is encoded. A FLAC file's own header says so, and what Qobuz announced with the
+/// url stands in for a file that has none.
+fn encoding(grant: &Grant, stream: &Stream<Long>) -> Option<Encoding> {
+    stream
+        .with(|_, spool| ranged::flac_format(spool))
+        .flatten()
+        .map(|(depth, rate)| Encoding::Flac { depth, rate })
+        .or(grant.encoding)
 }
 
 /// A seekable decoder over the whole of a track.
 fn file_decoder(id: &str, stream: &Stream<Long>) -> Option<rodio::Decoder<'static, Media>> {
-    let builder = rodio::Decoder::builder()
+    let builder = decode::builder()
         .with_data(Media::new(stream.reader()))
         .with_seekable(true);
     let builder = match stream.total() {

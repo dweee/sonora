@@ -48,6 +48,15 @@ fn titled(value: &Value) -> Option<(String, Option<String>)> {
     }
 }
 
+/// Whether a user record's plan streams full tracks at any quality. A free account's plan lists
+/// nothing it may do.
+pub(crate) fn streams(user: &Value) -> bool {
+    let plan = &user["credential"]["parameters"];
+    ["lossy_streaming", "lossless_streaming", "hires_streaming"]
+        .iter()
+        .any(|right| plan[right].as_bool().unwrap_or(false))
+}
+
 pub(crate) fn profile(user: &Value) -> Option<UserProfile> {
     let id = id(&user["id"])?;
     let display_name = text(&user["display_name"])

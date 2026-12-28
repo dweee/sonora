@@ -8,8 +8,8 @@ youtubemusic) come from
 Simple Icons (https://simpleicons.org), released under CC0 1.0. Each mark stays the
 trademark of its owner and is used only to point at that service.
 
-The scrobbling services' marks below are single-colour redrawings of each service's own logo,
-and each stays the trademark of its owner, used only to point at that service:
+The marks below are single-colour redrawings of each service's own logo, and each stays the
+trademark of its owner, used only to point at that service:
 
 - listenbrainz: the ListenBrainz monochrome icon by the MetaBrainz Foundation,
   https://github.com/metabrainz/design-system (brand/logos/ListenBrainz), licensed under
@@ -19,6 +19,8 @@ and each stays the trademark of its owner, used only to point at that service:
   whose project is licensed under the AGPL 3.0. Merged into one colour.
 - maloja: traced from the Maloja icon (maloja/web/static/png/favicon_large.png) in
   https://github.com/krateng/maloja, whose project is licensed under the GPL 3.0.
+- qobuz: the letters of Qobuz's icon (https://play.qobuz.com/favicon.svg), without the tile they
+  sit on. Rescaled to this folder's 24 px grid. Qobuz publishes it under no open licence.
 - tealfm: traced from the teal.fm icon (apps/site/public/favicon.ico) in
   https://github.com/teal-fm/teal, whose project is licensed under the MIT licence.
 

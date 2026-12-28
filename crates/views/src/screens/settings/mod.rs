@@ -26,7 +26,7 @@ use ui::{
 
 use crate::chrome::{Chrome, OutputPicker};
 use crate::shared::part::Part;
-use crate::shared::popups::{Asking, Credentials, SearchPopup};
+use crate::shared::popups::{Credentials, SearchPopup};
 use crate::shared::text;
 
 mod about;
@@ -313,9 +313,9 @@ pub struct SettingsView {
     theme_variants: Option<String>,
     /// The user's theme family waiting for the user to confirm its deletion.
     deleting_theme: Option<String>,
-    /// The fields of a sign-in to a server of the user's own or a service's account.
+    /// The fields of a sign-in to a server of the user's own.
     credentials: Credentials,
-    credentials_for: Option<Asking>,
+    credentials_for: Option<&'static str>,
     /// Whether the credentials dialog edits the stored sign-in of `credentials_for` rather than
     /// making a new one.
     editing_credentials: bool,

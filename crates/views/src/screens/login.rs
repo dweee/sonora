@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use crate::shared::device_code::device_code;
 use crate::shared::marks::ProviderMark;
-use crate::shared::popups::{AccountPicker, Asking, CookiePrompt, Credentials, CredentialsPrompt};
+use crate::shared::popups::{AccountPicker, CookiePrompt, Credentials, CredentialsPrompt};
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
@@ -62,7 +62,7 @@ pub struct LoginView {
     usage: Entity<Usage>,
     secret: Entity<Input>,
     credentials: Credentials,
-    credentials_for: Option<Asking>,
+    credentials_for: Option<&'static str>,
     manual_secret: Option<(&'static str, &'static str)>,
     /// The provider whose sign-in methods are up in a dialog, with its name.
     choosing: Option<(&'static str, &'static str)>,
@@ -128,10 +128,9 @@ impl LoginView {
             .update(cx, |session, cx| session.cancel_sign_in(cx));
     }
 
-    fn open_credentials(&mut self, asking: Asking, cx: &mut Context<Self>) {
+    fn open_credentials(&mut self, slug: &'static str, cx: &mut Context<Self>) {
         self.acted(cx);
-        self.credentials.ask(&asking, cx);
-        self.credentials_for = Some(asking);
+        self.credentials_for = Some(slug);
         cx.notify();
     }
 
@@ -152,13 +151,12 @@ impl LoginView {
     }
 
     fn submit_credentials(&mut self, cx: &mut Context<Self>) {
-        let Some(asking) = self.credentials_for.clone() else {
+        let Some(slug) = self.credentials_for else {
             return;
         };
-        let Some(method) = self.credentials.filled(&asking, false, cx) else {
+        let Some(method) = self.credentials.filled(slug, false, cx) else {
             return;
         };
-        let slug = asking.slug;
         self.clear_credentials(cx);
         self.start(slug, method, cx);
     }
@@ -208,9 +206,7 @@ impl LoginView {
             .map(|method| method.buttons(info.web_sign_in))
             .sum();
         match methods.as_slice() {
-            [method @ SignIn::Credentials { .. }] => {
-                self.open_credentials(Asking::new(slug, info.name, method), cx);
-            }
+            [SignIn::Credentials { .. }] => self.open_credentials(slug, cx),
             [SignIn::Secret] if buttons == 1 => self.start_manual(slug, info.name, cx),
             [method] if buttons == 1 => self.start(slug, method.clone(), cx),
             [] => {}
@@ -523,9 +519,7 @@ impl LoginView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.choice_running = true;
                         match &method {
-                            SignIn::Credentials { .. } => {
-                                this.open_credentials(Asking::new(slug, provider, &method), cx);
-                            }
+                            SignIn::Credentials { .. } => this.open_credentials(slug, cx),
                             method => this.start(slug, method.clone(), cx),
                         }
                     }))
@@ -577,7 +571,7 @@ impl LoginView {
 
     fn credentials_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
         CredentialsPrompt::new(&self.credentials)
-            .asking(self.credentials_for.as_ref())
+            .provider(self.credentials_for.unwrap_or("subsonic"))
             .on_submit(cx.listener(|this, _, _, cx| this.submit_credentials(cx)))
             .on_cancel(cx.listener(|this, _, _, cx| this.abandon_credentials(cx)))
     }

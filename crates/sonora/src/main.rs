@@ -147,17 +147,16 @@ fn main() -> ExitCode {
 
         let database = storage::Database::standard();
         let spotify = Arc::new(
-            spotify::SpotifyProvider::from_env()
-                .with_browser_confirmation(|| i18n::t!("login-browser-confirmed").to_string()),
+            spotify::SpotifyProvider::from_env().with_browser_confirmation(browser_confirmation),
         );
-        qobuz::allow_browser_sign_in(webview::supported());
+        let qobuz = qobuz::QobuzProvider::new().with_browser_confirmation(browser_confirmation);
         let providers: Vec<Arc<dyn music::MusicProvider>> = vec![
             Arc::new(youtube::YouTubeProvider::new()),
             spotify.clone(),
             Arc::new(apple::AppleProvider::new()),
             Arc::new(tidal::TidalProvider::new()),
             Arc::new(deezer::DeezerProvider::new()),
-            Arc::new(qobuz::QobuzProvider::new()),
+            Arc::new(qobuz),
             Arc::new(jellyfin::JellyfinProvider::new()),
             Arc::new(plex::PlexProvider::new()),
             Arc::new(subsonic::SubsonicProvider::new()),
@@ -340,6 +339,11 @@ fn follow(items: &[String], tail: bool, cx: &mut App) {
         let playback = Sonora::global(cx).playback.clone();
         playback.update(cx, |playback, cx| playback.open_paths(paths, tail, cx));
     }
+}
+
+/// What the browser says once a sign-in it was sent to has gone through.
+fn browser_confirmation() -> String {
+    i18n::t!("login-browser-confirmed").to_string()
 }
 
 /// The smallest copy of `cover` its provider's image server holds that still covers `edge`
