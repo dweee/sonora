@@ -1885,15 +1885,24 @@ fn copy_link_menu(
 ) -> MenuItem {
     let shared = share_link(kind, target.as_ref(), cx).ok();
     let is_local = target.as_ref().is_some_and(|target| target.shelf.local());
-    let public = target.as_ref().is_some_and(|target| {
-        !target.shelf.local()
-            && Sonora::global(cx)
-                .session
-                .read(cx)
-                .features_of(target.shelf)
-                .has::<PublicService>()
+    let domain = target.as_ref().and_then(|target| {
+        (!target.shelf.local())
+            .then(|| {
+                Sonora::global(cx)
+                    .session
+                    .read(cx)
+                    .features_of(target.shelf)
+                    .get::<PublicService>()
+                    .map(|service| service.domain)
+            })
+            .flatten()
     });
-    let address = shared.clone().filter(|_| public);
+    let public = domain.is_some();
+    // sono.rs resolves the upstream public services by link, not Qobuz; leaving the address off
+    // lets Qobuz songs use their ISRC at once and lets albums and artists look up by name.
+    let address = shared
+        .clone()
+        .filter(|_| domain.is_some_and(|domain| domain != "qobuz.com"));
     let local = shared
         .filter(|_| is_local)
         .and_then(|link| link.strip_prefix("file://").map(str::to_owned));
