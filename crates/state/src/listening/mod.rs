@@ -4,7 +4,7 @@
 //! the provider signed in there, finding the others' songs on it, and local files are never
 //! shared. A server or host that cannot do that keeps every member on the session's provider.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, SharedString, Task};
@@ -24,6 +24,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::{
     AppSettings, Io, Outcome, Playback, Queue, Session, SessionEvent, SessionState, Toasts,
 };
+
+/// How many session-scoped track copies or unplayable track ids are retained during one active
+/// session before older entries are evicted.
+const CACHE_LIMIT: usize = 256;
 
 /// Playback here held for a song of the session that cannot play on this provider. The hold
 /// stands until the session moves on, since nothing here is shared meanwhile, so playback let
@@ -98,6 +102,8 @@ pub struct Listening {
     /// This app's own copies of session tracks from a provider whose artwork is private, read by
     /// id so their covers load with this account. `None` marks a track that could not be read.
     own: HashMap<TrackId, Option<Track>>,
+    /// Insertion order for [`Self::own`], bounding memory during long sessions.
+    own_order: VecDeque<TrackId>,
     /// The read of those copies under way. Only a current track still being read holds
     /// playback back, and the queue picks up the rest as they arrive.
     reading: Option<Task<()>>,
@@ -117,6 +123,8 @@ pub struct Listening {
     /// The session's songs that failed to load here. They are not loaded again, so a failure of
     /// this app's own, such as a region or a tier, never takes the song from the others.
     unplayable: HashSet<TrackId>,
+    /// Insertion order for [`Self::unplayable`], bounding memory during long sessions.
+    unplayable_order: VecDeque<TrackId>,
 }
 
 impl Listening {
@@ -169,6 +177,7 @@ impl Listening {
             saving: None,
             rejected: false,
             own: HashMap::new(),
+            own_order: VecDeque::new(),
             reading: None,
             matches: Matches::default(),
             finding: None,
@@ -176,6 +185,7 @@ impl Listening {
             told: None,
             cleaned: None,
             unplayable: HashSet::new(),
+            unplayable_order: VecDeque::new(),
         }
     }
 
@@ -639,6 +649,7 @@ impl Listening {
         self.deferred = None;
         self.code_shown = false;
         self.own.clear();
+        self.own_order.clear();
         self.reading = None;
         self.matches.clear();
         self.finding = None;
@@ -646,6 +657,7 @@ impl Listening {
         self.told = None;
         self.cleaned = None;
         self.unplayable.clear();
+        self.unplayable_order.clear();
         self.clocked = false;
         cx.notify();
     }
@@ -679,6 +691,7 @@ impl Listening {
                 // copies read and songs found by the account signed in before must not play
                 // under this one
                 self.own.clear();
+                self.own_order.clear();
                 self.reading = None;
                 self.matches.clear();
                 self.finding = None;
@@ -686,6 +699,7 @@ impl Listening {
                 self.told = None;
                 self.cleaned = None;
                 self.unplayable.clear();
+                self.unplayable_order.clear();
                 // what plays here is another provider's now, so the session is played anew and
                 // the others see where this app listens
                 if mixed {
@@ -1132,7 +1146,7 @@ impl Listening {
                         && let Some(id) = &hit.track.id
                     {
                         // found with this account, so it needs no copy of its own
-                        this.own.insert(id.clone(), Some(hit.track.clone()));
+                        this.remember_own(id.clone(), Some(hit.track.clone()));
                         fresh = true;
                     }
                     this.matches.record(wanted, found);
@@ -1151,6 +1165,33 @@ impl Listening {
             },
             cx,
         ));
+    }
+
+    /// Stores this app's own copy of a session track, evicting the oldest entries past
+    /// [`CACHE_LIMIT`] so memory stays bounded during long sessions.
+    fn remember_own(&mut self, id: TrackId, track: Option<Track>) {
+        if self.own.insert(id.clone(), track).is_none() {
+            self.own_order.push_back(id);
+            while self.own.len() > CACHE_LIMIT {
+                let Some(oldest) = self.own_order.pop_front() else {
+                    break;
+                };
+                self.own.remove(&oldest);
+            }
+        }
+    }
+
+    /// Marks `id` as unplayable on this account, evicting the oldest entries past [`CACHE_LIMIT`].
+    fn mark_unplayable(&mut self, id: TrackId) {
+        if self.unplayable.insert(id.clone()) {
+            self.unplayable_order.push_back(id);
+            while self.unplayable.len() > CACHE_LIMIT {
+                let Some(oldest) = self.unplayable_order.pop_front() else {
+                    break;
+                };
+                self.unplayable.remove(&oldest);
+            }
+        }
     }
 
     /// Whether this app still needs its own copy of track `id`. Only a provider whose artwork
@@ -1193,7 +1234,7 @@ impl Listening {
                 });
                 for id in asked {
                     let track = read.remove(&id.to_string());
-                    this.own.insert(id, track);
+                    this.remember_own(id, track);
                 }
                 let own = &this.own;
                 this.queue.update(cx, |queue, cx| {
@@ -1465,7 +1506,7 @@ impl Listening {
             self.tag(),
             carried.name
         );
-        self.unplayable.insert(failed);
+        self.mark_unplayable(failed);
         self.stop_for(&carried.track, Held::MovingOn, cx);
         self.tell_about(
             &carried.track,

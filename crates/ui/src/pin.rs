@@ -13,7 +13,7 @@ use crate::drag::Ghost;
 /// The id every liked songs pin carries.
 const LIKED_ID: &str = "liked";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PinKind {
     Album,

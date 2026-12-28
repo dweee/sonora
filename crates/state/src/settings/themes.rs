@@ -220,6 +220,49 @@ pub(super) fn catalog(user: &[ThemeVariant]) -> Vec<ThemeFamily> {
     families
 }
 
+/// Loads the single theme file for `id` from `directory`, without scanning the folder. Used at
+/// startup so a selected custom theme paints on the first frame while the rest of the folder
+/// loads off the UI thread.
+pub(super) fn load_one(directory: &Path, id: &str) -> Option<ThemeVariant> {
+    if id.is_empty() || reserved(id) {
+        return None;
+    }
+    let valid_part =
+        |part: &str| !part.is_empty() && part != "." && part != ".." && !part.contains('\\');
+    let (path, family) = match id.split_once('/') {
+        Some((family, stem)) => {
+            if stem.contains('/') || !valid_part(family) || !valid_part(stem) || reserved(family) {
+                return None;
+            }
+            (directory.join(family).join(format!("{stem}.json")), family)
+        }
+        None => {
+            if !valid_part(id) {
+                return None;
+            }
+            (directory.join(format!("{id}.json")), id)
+        }
+    };
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::warn!("settings: cannot read theme {}: {error}", path.display());
+            return None;
+        }
+    };
+    match parse(&bytes, &path.display().to_string(), family) {
+        Ok(theme) => Some(ThemeVariant {
+            id: id.to_owned(),
+            ..theme
+        }),
+        Err(error) => {
+            log::warn!("settings: cannot load theme {}: {error:#}", path.display());
+            None
+        }
+    }
+}
+
 /// Loads every valid theme in `directory`: loose JSON files and JSON files one folder down, any of
 /// which may be a symlink. A file that fails to read or parse keeps its `previous` value, so a
 /// half-written save does not make a theme flicker away.
@@ -867,5 +910,21 @@ mod tests {
         let installed = load(&themes, &[]).themes;
         assert_eq!(install(&offer, &themes, &installed).unwrap(), "family-2");
         assert!(family.join("dark.json").is_symlink());
+    }
+
+    #[test]
+    fn load_one_reads_a_single_loose_or_family_theme_and_rejects_reserved_or_traversal_ids() {
+        let (_root, _themes, source) = dotfiles();
+        fs::write(source.join("dark.json"), theme("Reserved")).unwrap();
+        assert_eq!(load_one(&source, "loose").unwrap().title, "Loose");
+        assert_eq!(
+            load_one(&source, "family/dark").unwrap().title,
+            "Family Dark"
+        );
+        assert!(load_one(&source, "dark").is_none());
+        assert!(load_one(&source, "system").is_none());
+        assert!(load_one(&source, "../loose").is_none());
+        assert!(load_one(&source, "family/../loose").is_none());
+        assert!(load_one(&source, "a/b/c").is_none());
     }
 }

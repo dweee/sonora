@@ -96,17 +96,29 @@ impl Lyrics {
         })
         .detach();
         cx.observe(&queue, |this, _, cx| this.prefetch(cx)).detach();
-        cx.subscribe(&session, |this, _, event, cx| {
-            if !matches!(event, SessionEvent::LocalChanged) {
-                return;
+        cx.subscribe(&session, |this, _, event, cx| match event {
+            SessionEvent::LocalChanged => {
+                this.recent.retain(|(id, _)| !id.is_local());
+                this.ahead = None;
+                this.ahead_of = None;
+                if this.following.as_ref().is_some_and(TrackId::is_local) {
+                    this.forget(cx);
+                    this.follow(cx);
+                }
             }
-            this.recent.retain(|(id, _)| !id.is_local());
-            this.ahead = None;
-            this.ahead_of = None;
-            if this.following.as_ref().is_some_and(TrackId::is_local) {
-                this.forget(cx);
-                this.follow(cx);
+            SessionEvent::SignedOut => {
+                this.recent.retain(|(id, _)| id.is_local());
+                if this.ahead_of.as_ref().is_none_or(|id| !id.is_local()) {
+                    this.ahead = None;
+                    this.ahead_of = None;
+                }
+                this.preparing.retain(|(id, _, _)| id.is_local());
+                if this.following.as_ref().is_some_and(|id| !id.is_local()) {
+                    this.romanizing = None;
+                    this.forget(cx);
+                }
             }
+            SessionEvent::SignedIn | SessionEvent::Reconnected | SessionEvent::WentOffline => {}
         })
         .detach();
         cx.observe(&settings, |this, settings, cx| {

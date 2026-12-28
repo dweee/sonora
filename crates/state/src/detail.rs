@@ -73,6 +73,13 @@ pub struct Detail {
     request: Option<AbortHandle>,
     fill: Option<Task<()>>,
     filling_request: Option<AbortHandle>,
+    /// The write keeping the playlist's rows for its next open, serialized so edits cannot land
+    /// out of order.
+    keeping: Option<Task<()>>,
+    keeping_request: Option<AbortHandle>,
+    /// Whether another playlist edit arrived while [`Self::keeping`] was in flight, so one more
+    /// snapshot writes once it finishes instead of cloning on every edit.
+    keep_again: bool,
     mosaic: Option<Task<()>>,
     /// The quiet reload of an album whose countdown just ended.
     release: Option<Task<()>>,
@@ -98,6 +105,7 @@ impl Detail {
         cx.subscribe(&session, |this, _, event, cx| match event {
             SessionEvent::SignedOut => {
                 if !this.id.as_ref().is_some_and(ItemId::is_local) {
+                    this.cancel_keeping();
                     this.clear();
                     cx.notify();
                 }
@@ -263,6 +271,9 @@ impl Detail {
             request: None,
             fill: None,
             filling_request: None,
+            keeping: None,
+            keeping_request: None,
+            keep_again: false,
             mosaic: None,
             release: None,
             release_tries: 0,
@@ -777,8 +788,9 @@ impl Detail {
     }
 
     /// Keeps the playlist for the next time it opens once the page holds every row of it,
-    /// fresh, which is after it listed the playlist to the end or changed it.
-    fn keep_page(&self, cx: &App) {
+    /// fresh, which is after it listed the playlist to the end or changed it. Serialized so
+    /// edits cannot land out of order, coalescing rapid edits to avoid redundant track clones.
+    fn keep_page(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(playlist)) = (self.id.as_ref(), self.playlist.clone()) else {
             return;
         };
@@ -788,11 +800,35 @@ impl Detail {
         let Some(catalog) = self.session.read(cx).catalog(Shelf::of(id)) else {
             return;
         };
+        if self.keeping.is_some() {
+            self.keep_again = true;
+            return;
+        }
         let tracks = self.tracks.clone();
-        drop(
-            self.io
-                .spawn(async move { catalog.keep_playlist(playlist, tracks).await }),
-        );
+        let request = self
+            .io
+            .spawn(async move { catalog.keep_playlist(playlist, tracks).await });
+        self.keeping_request = Some(request.abort_handle());
+        self.keeping = Some(cx.spawn(async move |this, cx| {
+            let _ = request.await;
+            this.update(cx, |this, cx| {
+                this.keeping = None;
+                this.keeping_request = None;
+                if std::mem::take(&mut this.keep_again) {
+                    this.keep_page(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Cancels any in-flight playlist cache write when the account signs out.
+    fn cancel_keeping(&mut self) {
+        self.keeping = None;
+        self.keep_again = false;
+        if let Some(request) = self.keeping_request.take() {
+            request.abort();
+        }
     }
 
     /// Asks the provider for the page, showing the loading state until it lands. A playlist
@@ -991,20 +1027,35 @@ impl Detail {
                 self.continuation = None;
                 self.fill(cx);
             }
-            Loaded::Playlist(detail) => {
-                let mut playlist = detail.playlist.clone();
-                playlist.cover = self.playlist_cover(&playlist, cx);
-                if playlist.cover.is_none() {
-                    self.paint_mosaic(&playlist, &detail.tracks, cx);
+            Loaded::Playlist(detail) => match Arc::try_unwrap(detail) {
+                Ok(mut detail) => {
+                    detail.playlist.cover = self.playlist_cover(&detail.playlist, cx);
+                    if detail.playlist.cover.is_none() {
+                        self.paint_mosaic(&detail.playlist, &detail.tracks, cx);
+                    }
+                    self.header = Some(playlist_header(&detail.playlist));
+                    self.playlist_revision = detail.playlist.revision.clone();
+                    self.playlist = Some(detail.playlist);
+                    self.tracks.clear();
+                    self.withheld = Withheld::default();
+                    self.take_rows(detail.tracks, cx);
+                    self.continuation = detail.continuation;
                 }
-                self.header = Some(playlist_header(&playlist));
-                self.playlist = Some(playlist);
-                self.tracks.clear();
-                self.withheld = Withheld::default();
-                self.take_rows(detail.tracks.iter().cloned(), cx);
-                self.continuation = detail.continuation.clone();
-                self.playlist_revision.clone_from(&detail.playlist.revision);
-            }
+                Err(detail) => {
+                    let mut playlist = detail.playlist.clone();
+                    playlist.cover = self.playlist_cover(&playlist, cx);
+                    if playlist.cover.is_none() {
+                        self.paint_mosaic(&playlist, &detail.tracks, cx);
+                    }
+                    self.header = Some(playlist_header(&playlist));
+                    self.playlist = Some(playlist);
+                    self.tracks.clear();
+                    self.withheld = Withheld::default();
+                    self.take_rows(detail.tracks.iter().cloned(), cx);
+                    self.continuation = detail.continuation.clone();
+                    self.playlist_revision.clone_from(&detail.playlist.revision);
+                }
+            },
         }
         self.loaded = true;
         self.load_more(cx);
@@ -1019,6 +1070,7 @@ impl Detail {
         if let Some(request) = self.filling_request.take() {
             request.abort();
         }
+        self.keep_again = false;
         self.mosaic = None;
         self.release = None;
         self.release_tries = 0;

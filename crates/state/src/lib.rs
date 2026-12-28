@@ -380,6 +380,7 @@ pub fn init(
     cx.set_global(io.clone());
     let settings = cx.new(|cx| {
         let mut settings = AppSettings::load(database.clone());
+        settings.load_extras(io.clone(), cx);
         settings.watch_files(cx);
         accent::watch(cx);
         settings.report_broken(cx);
