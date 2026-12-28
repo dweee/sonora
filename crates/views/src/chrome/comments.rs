@@ -13,12 +13,12 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Corners, Entity, EventEmitter, Focusable as _, FontWeight,
     Hsla, ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, SpringConfig,
-    StyleRefinement, StyledText, Window, canvas, div, list, px, svg,
+    StyleRefinement, StyledText, Subscription, Window, canvas, div, list, px, svg,
 };
 use i18n::t;
 use music::{Comment, TrackId};
 use router::{Destination, Link as _};
-use state::{CommentsState, Playback, Shelf, Sonora};
+use state::{CommentsState, Playback, PlaybackState, Shelf, Sonora};
 use ui::{
     ActiveTheme as _, Button, ClippedText, Dismiss, FORM_CONTEXT, FocusAfterFrame as _, Glass as _,
     Glowing as _, Input, Label, Perch, Scrollbar, Scroller, Skeleton, Smooth as _, Sprung, Submit,
@@ -104,7 +104,14 @@ pub(crate) struct Comments {
     composed: Rc<Cell<Pixels>>,
     /// The song the comments are of, so a reply in progress goes with the song it answers.
     track: Option<TrackId>,
-    _moment: gpui::Task<()>,
+    /// Whether the Comments panel is currently shown in the sidebar.
+    panel_shown: bool,
+    /// Whether the host window is visible (not minimized or hidden).
+    window_visible: bool,
+    /// Watches the host window's visibility so timers stop while minimized.
+    visibility: Option<Subscription>,
+    /// Updates the timestamp at the field's end while composing during active playback.
+    moment: Option<gpui::Task<()>>,
 }
 
 /// What the list asks of the panel around it.
@@ -150,7 +157,19 @@ impl Comments {
             } else if gone {
                 this.drop_reply(cx);
             }
+            if this.is_visible() {
+                this.show_moment(cx);
+            }
+            this.sync_moment(cx);
             cx.notify();
+        })
+        .detach();
+        let playback = Sonora::global(cx).playback.clone();
+        cx.observe(&playback, |this: &mut Self, _, cx| {
+            if this.is_visible() {
+                this.show_moment(cx);
+            }
+            this.sync_moment(cx);
         })
         .detach();
         let list = cx.new(CommentList::new);
@@ -162,6 +181,7 @@ impl Comments {
             ListEvent::Reply(comment) => {
                 this.replying = Some(comment.clone());
                 this.show_moment(cx);
+                this.sync_moment(cx);
                 this.focusing = true;
                 this.field
                     .update(cx, |field, cx| field.set_hint("comments-reply-hint", cx));
@@ -181,6 +201,7 @@ impl Comments {
         cx.observe(&field, |this: &mut Self, _, cx| {
             // the moment shows as soon as something is written, and goes with it
             this.show_moment(cx);
+            this.sync_moment(cx);
             cx.notify();
         })
         .detach();
@@ -202,16 +223,79 @@ impl Comments {
             foot: None,
             composed: Rc::new(Cell::new(cx.theme().metrics.control)),
             track: thread.read(cx).track().cloned(),
-            // the field says where a comment written now lands, which moves as the song plays
-            _moment: cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(MOMENT_BEAT).await;
-                    if this.update(cx, |this, cx| this.show_moment(cx)).is_err() {
-                        break;
-                    }
-                }
-            }),
+            panel_shown: false,
+            window_visible: true,
+            visibility: None,
+            moment: None,
         }
+    }
+
+    /// Tells the panel whether it is currently shown in the sidebar. Hidden panels drop their
+    /// polling timers until opened again.
+    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.panel_shown == shown {
+            return;
+        }
+        self.panel_shown = shown;
+        self.sync_visibility(cx);
+    }
+
+    fn is_visible(&self) -> bool {
+        self.panel_shown && self.window_visible
+    }
+
+    fn sync_visibility(&mut self, cx: &mut Context<Self>) {
+        let visible = self.is_visible();
+        self.pops.update(cx, |pops, cx| pops.set_shown(visible, cx));
+        if visible {
+            self.show_moment(cx);
+        }
+        self.sync_moment(cx);
+    }
+
+    /// Whether the compose field needs a live 250 ms timer to follow playback position.
+    fn needs_moment(&self, cx: &App) -> bool {
+        let sonora = Sonora::global(cx);
+        let thread = sonora.comments.read(cx);
+        self.is_visible()
+            && thread.wanted()
+            && thread.of_playing()
+            && self
+                .replying
+                .as_ref()
+                .and_then(|comment| comment.at)
+                .is_none()
+            && !self.field.read(cx).text().trim().is_empty()
+            && *sonora.playback.read(cx).state() == PlaybackState::Playing
+    }
+
+    /// Starts or stops the live timestamp timer to match [`Self::needs_moment`].
+    fn sync_moment(&mut self, cx: &mut Context<Self>) {
+        if !self.needs_moment(cx) {
+            self.moment = None;
+            return;
+        }
+        if self.moment.is_some() {
+            return;
+        }
+        self.moment = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(MOMENT_BEAT).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if !this.needs_moment(cx) {
+                            this.moment = None;
+                            return false;
+                        }
+                        this.show_moment(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Shows at the field's end the moment a comment written now lands at, once there is
@@ -351,6 +435,7 @@ impl Comments {
     fn cancel_reply(&mut self, cx: &mut Context<Self>) {
         self.replying = None;
         self.show_moment(cx);
+        self.sync_moment(cx);
         self.field
             .update(cx, |field, cx| field.set_hint("comments-write-hint", cx));
         cx.notify();
@@ -452,6 +537,24 @@ impl gpui::EventEmitter<ListEvent> for CommentList {}
 
 impl Render for Comments {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible_now = window.is_visible();
+        if self.window_visible != visible_now {
+            self.window_visible = visible_now;
+            self.sync_visibility(cx);
+        }
+        if self.visibility.is_none() {
+            let me = cx.entity().downgrade();
+            self.visibility = Some(window.observe_window_visibility(move |visibility, _, cx| {
+                let visible = visibility.is_visible();
+                me.update(cx, |this, cx| {
+                    if this.window_visible != visible {
+                        this.window_visible = visible;
+                        this.sync_visibility(cx);
+                    }
+                })
+                .ok();
+            }));
+        }
         let theme = *cx.theme();
         let header = div()
             .flex()
@@ -1485,21 +1588,28 @@ struct Pops {
     /// were worked out from.
     runs: Vec<usize>,
     ran: (usize, usize),
-    _beat: gpui::Task<()>,
+    /// Whether the Comments panel is visible and its window is not hidden.
+    shown: bool,
+    /// Periodic playback check running only while live comment pops are active.
+    beat: Option<gpui::Task<()>>,
 }
 
 impl EventEmitter<PopEvent> for Pops {}
 
 impl Pops {
     fn new(cx: &mut Context<Self>) -> Self {
-        let beat = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(BEAT).await;
-                if this.update(cx, |this, cx| this.check(cx)).is_err() {
-                    break;
-                }
-            }
-        });
+        let thread = Sonora::global(cx).comments.clone();
+        cx.observe(&thread, |this: &mut Self, _, cx| {
+            this.check(cx);
+            this.sync_beat(cx);
+        })
+        .detach();
+        let playback = Sonora::global(cx).playback.clone();
+        cx.observe(&playback, |this: &mut Self, _, cx| {
+            this.check(cx);
+            this.sync_beat(cx);
+        })
+        .detach();
         Self {
             pops: Vec::new(),
             track: None,
@@ -1513,8 +1623,79 @@ impl Pops {
             landing: None,
             runs: Vec::new(),
             ran: (0, 0),
-            _beat: beat,
+            shown: false,
+            beat: None,
         }
+    }
+
+    /// Tells the pops whether the Comments panel is visible. Hidden pops drop their timer and
+    /// clear any lingering bubbles until shown again.
+    fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        if !shown {
+            self.beat = None;
+            self.track = None;
+            self.landing = None;
+            self.runs.clear();
+            if !self.pops.is_empty() {
+                self.pops.clear();
+                cx.notify();
+            }
+            return;
+        }
+        self.check(cx);
+        self.sync_beat(cx);
+    }
+
+    /// Whether the 150 ms playback poll is needed right now: the panel is visible on the playing
+    /// song's ready comments, and either pops are lingering or playback is advancing through timed
+    /// comments.
+    fn needs_beat(&self, cx: &App) -> bool {
+        let sonora = Sonora::global(cx);
+        let thread = sonora.comments.read(cx);
+        if !self.shown
+            || !thread.wanted()
+            || !thread.of_playing()
+            || *thread.state() != CommentsState::Ready
+        {
+            return false;
+        }
+        if !self.pops.is_empty() || self.landing.is_some() {
+            return true;
+        }
+        *sonora.playback.read(cx).state() == PlaybackState::Playing && !thread.timed().is_empty()
+    }
+
+    /// Starts or stops the 150 ms polling loop to match [`Self::needs_beat`].
+    fn sync_beat(&mut self, cx: &mut Context<Self>) {
+        if !self.needs_beat(cx) {
+            self.beat = None;
+            return;
+        }
+        if self.beat.is_some() {
+            return;
+        }
+        self.beat = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BEAT).await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        this.check(cx);
+                        if !this.needs_beat(cx) {
+                            this.beat = None;
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Puts up the run of the moment the listener played the song from by pressing `comment`'s,
@@ -1552,6 +1733,7 @@ impl Pops {
             self.put_up(comment, now);
         }
         self.landing = Some((at, now));
+        self.sync_beat(cx);
         cx.notify();
     }
 
@@ -1715,7 +1897,11 @@ impl Pops {
         let sonora = Sonora::global(cx);
         let thread = sonora.comments.read(cx);
         // only the song playing has its comments pop up as it plays
-        if !thread.wanted() || !thread.of_playing() || *thread.state() != CommentsState::Ready {
+        if !self.shown
+            || !thread.wanted()
+            || !thread.of_playing()
+            || *thread.state() != CommentsState::Ready
+        {
             self.track = None;
             self.runs.clear();
             if !self.pops.is_empty() {

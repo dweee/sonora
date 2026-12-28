@@ -1221,6 +1221,9 @@ impl Root {
             self.shells
                 .fullscreen
                 .update(cx, |fullscreen, cx| fullscreen.set_shown(opening, cx));
+            self.shells
+                .workspace
+                .update(cx, |workspace, cx| workspace.set_shown(!opening, cx));
             if opening {
                 self.ambient.update(cx, |ambient, _| ambient.enter());
             }

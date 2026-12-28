@@ -22,6 +22,10 @@ pub(crate) struct SidebarRight {
     width: Pixels,
     open: bool,
     tab: SideTab,
+    /// Whether the host workspace is on show (not covered by fullscreen).
+    host_shown: bool,
+    /// Whether the window is currently too narrow to show the right sidebar.
+    narrow_hidden: bool,
     resize: super::SidebarResize,
     /// The entrance of the tab the open sidebar just switched to, the one a page makes as the
     /// listener moves to it, while it plays.
@@ -71,6 +75,8 @@ impl SidebarRight {
             width,
             open,
             tab,
+            host_shown: true,
+            narrow_hidden: false,
             resize: Default::default(),
             entrance: None,
         };
@@ -94,9 +100,23 @@ impl SidebarRight {
     /// Takes the width the workspace shows this frame, so the sidebar keeps drawing until a
     /// slide or drag is over.
     pub(crate) fn present(&mut self, shown: Pixels, target: Pixels, cx: &mut Context<Self>) {
+        let narrow = self.open && shown == Pixels::ZERO && target == Pixels::ZERO;
+        if self.narrow_hidden != narrow {
+            self.narrow_hidden = narrow;
+            self.sync_comments(cx);
+        }
         if self.resize.present(shown, target, MIN_WIDTH) {
             cx.notify();
         }
+    }
+
+    /// Tells the sidebar whether its workspace is visible (not hidden behind fullscreen).
+    pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.host_shown == shown {
+            return;
+        }
+        self.host_shown = shown;
+        self.sync_comments(cx);
     }
 
     pub(crate) fn available(window: &Window) -> bool {
@@ -231,6 +251,14 @@ impl SidebarRight {
             .comments
             .clone()
             .update(cx, |comments, cx| comments.want(shown, cx));
+        self.sync_comments(cx);
+    }
+
+    fn sync_comments(&self, cx: &mut App) {
+        let visible =
+            self.host_shown && self.open && self.tab == SideTab::Comments && !self.narrow_hidden;
+        self.comments
+            .update(cx, |comments, cx| comments.set_shown(visible, cx));
     }
 
     fn persist(&self, cx: &mut Context<Self>) {
